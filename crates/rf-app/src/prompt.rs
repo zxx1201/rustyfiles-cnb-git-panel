@@ -627,6 +627,11 @@ impl Render for DialogView {
         let normal_hover = p.dialog_button_hover();
         let normal_pressed = p.dialog_button_pressed();
         let windowed = self.owner.is_some();
+        // A dialog drawn in the window (not a window of its own) never grows taller than the window: the
+        // message and the check list share what the title, the option rows and the buttons leave, and
+        // when even that is too little the body between title and buttons scrolls instead of pushing
+        // the buttons under the window's edge.
+        let card_max_h = (window.viewport_size().height - px(24.)).max(px(240.));
         let mut buttons = h_flex().gap_2().justify_end();
         for (ix, b) in self.buttons.iter().enumerate() {
             let (bg, fg) = match b.kind {
@@ -755,6 +760,7 @@ impl Render for DialogView {
                 v_flex()
                     .relative()
                     .w(px(if self.rich.is_some() { RICH_W } else { PLAIN_W }))
+                    .when(!windowed, |d| d.max_h(card_max_h))
                     .when(!windowed, |d| d.rounded(theme::RADIUS).bg(p.card_bg).border_1().border_color(p.border).shadow_lg())
                     // a window of its own: the glass is its surface, with the popups' wash over it, and it is as tall as this card
                     .when(windowed, |d| {
@@ -766,15 +772,41 @@ impl Render for DialogView {
                     .children(self.rich.as_ref().map(|r| rich_body(&self.title, self.message.clone(), r, &p)))
                     .when(self.rich.is_none(), |d| d.child(
                         v_flex()
+                            .id("dlg-body")
                             .p_6()
                             .gap_3()
+                            // the safety net: when the window is shorter than the dialog (many files, a
+                            // small screen) the body scrolls and the title/buttons stay where they are
+                            .when(!windowed, |d| d.flex_1().min_h_0().overflow_y_scroll())
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
                             .children(self.message.clone().map(|m| {
-                                // A long message (the history purge's path list, commands and force-push
-                                // notes) scrolls inside the dialog instead of pushing the buttons out of
-                                // the window. A dialog with a check list reserves the room for it.
-                                let reserve = if self.checks.is_empty() { 300. } else { 580. };
-                                let room = (window.viewport_size().height - px(reserve)).max(px(120.));
+                                // A long message (the history purge's path list, the commit dialog's hook
+                                // note and command preview) scrolls inside the dialog instead of pushing
+                                // the buttons out of the window. Its room is what the rest of the dialog
+                                // leaves the window: title, text box, option rows, check list, buttons and
+                                // the paddings and gaps between them.
+                                let checks_h = if self.checks.is_empty() {
+                                    0.
+                                } else {
+                                    let rows = self.checks.len() * 30 + if self.checks.len() > 1 { 26 } else { 0 } + 2;
+                                    rows.min(300) as f32
+                                };
+                                let children = 1 // title
+                                    + 1 // message
+                                    + usize::from(self.input.is_some())
+                                    + usize::from(self.error.is_some())
+                                    + self.choices.len()
+                                    + usize::from(!self.checks.is_empty());
+                                let fixed = 65. // footer: py_4 top and bottom, its border and the 32 px button row
+                                    + 2. // card border
+                                    + 48. // p_6 top and bottom
+                                    + 28. // title line
+                                    + children.saturating_sub(1) as f32 * 12. // gap_3 between the children
+                                    + if self.input.is_some() { 34. } else { 0. }
+                                    + if self.error.is_some() { 20. } else { 0. }
+                                    + self.choices.len() as f32 * 54.
+                                    + checks_h;
+                                let room = (window.viewport_size().height - px(fixed + 24.)).max(px(120.));
                                 div()
                                     .id("dlg-message")
                                     .max_h(room)
@@ -814,7 +846,7 @@ impl Render for DialogView {
                             .children(choice_rows)
                             .when(!self.checks.is_empty(), |d| d.child(self.check_list(&p, cx))),
                     ))
-                    .child(div().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(self.button_row(buttons, &p, cx)))
+                    .child(div().flex_shrink_0().px_6().py_4().bg(p.hover).border_t_1().border_color(p.divider).child(self.button_row(buttons, &p, cx)))
                     .with_animation("dialog-in", Animation::new(std::time::Duration::from_millis(160)).with_easing(ease_out_quint()), move |el, t| {
                         if windowed { el.opacity(t) } else { el.opacity(t).mt(px(10. * (1. - t))) }
                     }),

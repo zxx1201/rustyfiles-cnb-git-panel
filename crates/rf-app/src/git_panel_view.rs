@@ -2831,10 +2831,7 @@ impl GitPanel {
                     m.push_str(&tf!("Scope: {}", format!("{rel}/")));
                     m.push_str("\n\n");
                 }
-                m.push_str(&tf!(
-                    "{}\n\n{}\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed).",
-                    hint, preview
-                ));
+                m.push_str(&tf!("{}\n\n{}", hint, preview));
                 m
             }),
             Some((
