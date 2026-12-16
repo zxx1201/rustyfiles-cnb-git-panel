@@ -148,6 +148,23 @@ pub fn show_with_checks(
     show_inner(title, message, None, false, choices, checks, buttons, None, side, window, cx)
 }
 
+/// `show_with_checks` plus a text box above the options (the Git panel's commit message: without
+/// it the dialog asked for a message there was no place to write).
+#[allow(clippy::too_many_arguments)]
+pub fn show_input_with_checks(
+    title: impl Into<SharedString>,
+    message: Option<String>,
+    input: Option<(String, String)>,
+    choices: Vec<Choice>,
+    checks: Vec<Check>,
+    buttons: Vec<Button>,
+    side: Option<SideButton>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    show_inner(title, message, input, false, choices, checks, buttons, None, side, window, cx)
+}
+
 /// A plain notice with one button.
 pub fn notice(title: impl Into<SharedString>, message: String, window: &mut Window, cx: &mut App) {
     show(title, Some(message), None, vec![Button::new(crate::t!("Tamam"), Kind::Primary, |_, _, _| Ok(()))], window, cx)
@@ -535,6 +552,42 @@ impl DialogView {
     /// The check boxes, in a list that scrolls past ten rows.
     fn check_list(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let mut list = v_flex().id("dlg-checks").max_h(px(300.)).overflow_y_scroll().rounded(theme::RADIUS_SM).border_1().border_color(p.border).bg(p.content_bg);
+        // A long list (the commit dialog's files) needs "all" and "none" without 60 clicks.
+        if self.checks.len() > 1 {
+            let all: Vec<Rc<std::cell::Cell<bool>>> = self.checks.iter().map(|c| c.on.clone()).collect();
+            let (every, none) = (all.clone(), all.clone());
+            let link = |label: SharedString| {
+                div()
+                    .text_xs()
+                    .text_color(p.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child(label)
+            };
+            list = list.child(
+                h_flex()
+                    .h(px(26.))
+                    .px_2()
+                    .gap_3()
+                    .items_center()
+                    .flex_shrink_0()
+                    .border_b_1()
+                    .border_color(p.divider)
+                    .child(div().flex_1())
+                    .child(link(crate::t!("Select all").into()).id("dlg-checks-all").on_click(cx.listener(move |_, _, _, cx| {
+                        for c in &every {
+                            c.set(true);
+                        }
+                        cx.notify();
+                    })))
+                    .child(link(crate::t!("Clear").into()).id("dlg-checks-none").on_click(cx.listener(move |_, _, _, cx| {
+                        for c in &none {
+                            c.set(false);
+                        }
+                        cx.notify();
+                    }))),
+            );
+        }
         for (i, c) in self.checks.iter().enumerate() {
             let on = c.on.get();
             let cell = c.on.clone();
@@ -716,7 +769,19 @@ impl Render for DialogView {
                             .p_6()
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
-                            .children(self.message.clone().map(|m| div().text_sm().text_color(p.text_secondary).child(m)))
+                            .children(self.message.clone().map(|m| {
+                                // A long message (the history purge's path list, commands and force-push
+                                // notes) scrolls inside the dialog instead of pushing the buttons out of
+                                // the window. A dialog with a check list reserves the room for it.
+                                let reserve = if self.checks.is_empty() { 300. } else { 580. };
+                                let room = (window.viewport_size().height - px(reserve)).max(px(120.));
+                                div()
+                                    .id("dlg-message")
+                                    .max_h(room)
+                                    .overflow_y_scroll()
+                                    .scrollbar_width(px(10.))
+                                    .child(div().text_sm().text_color(p.text_secondary).child(m))
+                            }))
                             .children(self.input.as_ref().map(|i| {
                                 // a password that is not shown cannot be copied or cut out (issue 204: with the eye button it could be,
                                 // dots and all); shown, it can

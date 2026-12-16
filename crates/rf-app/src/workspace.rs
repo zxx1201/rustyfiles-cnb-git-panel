@@ -8263,6 +8263,8 @@ impl Workspace {
                         // Files-style git controls: ↑↓ (sync menu) and the branch (branch menu)
                         let view = self.active_tab().downgrade();
                         let (root, ahead, behind) = (g.root.clone(), g.ahead, g.behind);
+                        // 提交/面板默认只作用于当前文件夹：把活动标签的目录一起传下去。
+                        let current = self.active_tab().read(cx).current_dir();
                         let pill = |id: &'static str| {
                             h_flex()
                                 .id(id)
@@ -8288,7 +8290,7 @@ impl Workspace {
                                     .child(Icon::new(L::ArrowDownUp).size(px(12.)))
                                     .child(format!("{behind} / {ahead}"))
                                     .on_click(move |ev: &ClickEvent, window, cx| {
-                                        crate::git_ui::sync_menu(v1.clone(), r1.clone(), ahead, behind, ev.position(), window, cx)
+                                        crate::git_ui::sync_menu(v1.clone(), r1.clone(), current.clone(), ahead, behind, ev.position(), window, cx)
                                     }),
                             )
                             .child(

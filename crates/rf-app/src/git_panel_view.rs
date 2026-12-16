@@ -151,6 +151,8 @@ enum Msg {
 
 pub struct GitPanel {
     repo: PathBuf,
+    /// 打开面板时所在的文件夹（`repo` 之内）；提交默认只作用于它及其子目录。
+    base: PathBuf,
     tab: Tab,
     busy: bool,
     loaded: bool,
@@ -227,9 +229,12 @@ pub struct GitPanel {
 }
 
 impl GitPanel {
-    pub fn new(repo: PathBuf, cx: &mut Context<Self>) -> Self {
+    pub fn new(repo: PathBuf, base: PathBuf, cx: &mut Context<Self>) -> Self {
+        // 打开位置不在仓库里（或就是仓库根）时，按仓库根处理。
+        let base = if base.starts_with(&repo) { base } else { repo.clone() };
         let mut this = Self {
             repo: repo.clone(),
+            base,
             tab: Tab::Status,
             busy: false,
             loaded: false,
@@ -573,6 +578,26 @@ impl GitPanel {
     fn selected_paths(&self) -> Vec<String> {
         self.checked.iter().cloned().collect()
     }
+
+    /// 打开位置相对仓库根的路径（`/` 分隔）；面板开在仓库根时返回 `None`。
+    fn base_rel(&self) -> Option<String> {
+        let rel = self.base.strip_prefix(&self.repo).ok()?;
+        let s = rel.to_string_lossy().replace('\\', "/");
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// 提交/批量加入的默认范围：只算当前文件夹及其子目录。
+    fn in_base(&self, path: &str) -> bool {
+        match self.base_rel() {
+            Some(rel) => path == rel || path.starts_with(&format!("{rel}/")),
+            None => true,
+        }
+    }
+
+    /// 当前文件夹里的状态条目（提交与白名单批量 add 用）。
+    fn entries_in_base(&self) -> Vec<Entry> {
+        self.entries.iter().filter(|e| self.in_base(&e.path)).cloned().collect()
+    }
 }
 
 /// 递归构建「目录聚合 + 文件」行模型（目录行在前，按名字排序）。
@@ -746,7 +771,13 @@ impl Render for GitPanel {
                         Some(r) => format!("origin: {r}"),
                         None => t!("No remote repository").to_string(),
                     }),
-            );
+            )
+            .children(self.base_rel().map(|rel| {
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(tf!("Scope: {}", format!("{rel}/")))
+            }));
 
         let body = match self.tab {
             Tab::Status => self.render_status(&p, cx).into_any_element(),
@@ -897,12 +928,28 @@ impl GitPanel {
                 v.loaded = false;
                 v.reload(cx);
             }))
+            .child(btn(p, t!("Select all"), "gp-sel-all", cx, |v, _, cx| {
+                v.checked = v
+                    .visible
+                    .iter()
+                    .filter_map(|r| match r {
+                        Row::File { path, .. } => Some(path.clone()),
+                        Row::Dir { .. } => None,
+                    })
+                    .collect();
+                cx.notify();
+            }))
+            .child(btn(p, t!("Clear"), "gp-sel-none", cx, |v, _, cx| {
+                v.checked.clear();
+                cx.notify();
+            }))
             .child(btn(p, t!("Stage"), "gp-add", cx, |v, window, cx| {
                 let mut paths = v.selected_paths();
                 if paths.is_empty() {
                     paths = v
                         .entries
                         .iter()
+                        .filter(|e| v.in_base(&e.path))
                         .filter(|e| e.kind == EntryKind::Untracked || e.kind == EntryKind::Modified)
                         .map(|e| e.path.clone())
                         .collect();
@@ -945,7 +992,15 @@ impl GitPanel {
                     cx.notify();
                     return;
                 }
-                let plan = ops::plan_add_types(&types);
+                // 按清单挑出真正有改动的文件：`git add -- "*.v" "*.sv" …` 只要有一个扩展名
+                // 没有文件就会整体失败（pathspec did not match any files）。
+                let paths = ops::paths_of_types(&v.entries_in_base(), &types);
+                if paths.is_empty() {
+                    v.output = t!("No changed files of these allowlist types").into();
+                    cx.notify();
+                    return;
+                }
+                let plan = ops::plan_add(&paths);
                 v.run(plan, window, cx);
             }))
             .child(btn(p, t!("Discard selected…"), "gp-discard", cx, |v, window, cx| {
@@ -2647,9 +2702,10 @@ impl GitPanel {
         let files: Vec<String> = self
             .entries
             .iter()
-            .filter(|e| !e.kind.is_uncommitted() && e.kind != EntryKind::Ignored)
+            .filter(|e| e.kind != EntryKind::Ignored && self.in_base(&e.path))
             .map(|e| e.path.clone())
             .collect();
+        let entries = self.entries_in_base();
         let mut checks = Vec::new();
         for f in files.iter().take(60) {
             let on = self.checked.is_empty() || self.checked.contains(f);
@@ -2694,10 +2750,13 @@ impl GitPanel {
         for m in &platforms {
             platform_options.push(mode_short(&m.name).into());
         }
-        let preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- .\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- \"*.v\" \"*.sv\" … (all type sets)\n· Platform type set: git add -- the set's *.extensions\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
+        let preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- <this folder>/\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- the changed files of these types\n· Platform type set: git add -- the changed files of that set's types\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
         let (s1, s2) = (row1.clone(), row2.clone());
         let platforms2 = platforms.clone();
         let addv2 = addv.clone();
+        let scope = self.base_rel();
+        let scope2 = scope.clone();
+        let scope3 = scope.clone();
 
         let this = cx.entity().downgrade();
         let run = Button::new(t!("Commit"), Kind::Primary, {
@@ -2707,10 +2766,21 @@ impl GitPanel {
                 if msg.is_empty() {
                     return Err(t!("The commit message cannot be empty (template: scope: action + result)").into());
                 }
+                // 类型集也按清单挑文件：`git add -- "*.v" "*.sv" …` 会因某个扩展名没有文件而整体失败。
+                let types_of = |m: &ops::AddMode| -> Result<ops::AddSpec, String> {
+                    let paths = ops::paths_of_types(&entries, &m.types);
+                    if paths.is_empty() {
+                        return Err(tf!("No changed files of the type set {}", m.name));
+                    }
+                    Ok(ops::AddSpec::Paths(paths))
+                };
                 let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
-                    Some(m) => ops::AddSpec::Types(m.types.clone()),
+                    Some(m) => types_of(m)?,
                     None => match s1.get() {
-                        0 => ops::AddSpec::All,
+                        0 => match &scope {
+                            Some(rel) => ops::AddSpec::Folder(rel.clone()),
+                            None => ops::AddSpec::All,
+                        },
                         1 => ops::AddSpec::Paths(
                             file_list
                                 .iter()
@@ -2720,8 +2790,11 @@ impl GitPanel {
                                 .collect(),
                         ),
                         _ => match &addv2 {
-                            Some(m) => ops::AddSpec::Types(m.types.clone()),
-                            None => ops::AddSpec::All,
+                            Some(m) => types_of(m)?,
+                            None => match &scope {
+                                Some(rel) => ops::AddSpec::Folder(rel.clone()),
+                                None => ops::AddSpec::All,
+                            },
                         },
                     },
                 };
@@ -2739,18 +2812,34 @@ impl GitPanel {
                     return Err(t!("A skipped hook must be explained in the commit message").into());
                 }
                 let msg = format!("{msg}\n\n(no-verify: 已确认跳过 pre-commit)");
-                let plan = ops::plan_commit_with(&ops::AddSpec::All, &msg, true);
+                let add = match &scope2 {
+                    Some(rel) => ops::AddSpec::Folder(rel.clone()),
+                    None => ops::AddSpec::All,
+                };
+                let plan = ops::plan_commit_with(&add, &msg, true);
                 let _ = window;
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
                 Ok(())
             }
         });
 
-        prompt::show_with_checks(
+        prompt::show_input_with_checks(
             tf!("Commit changes · {} files", files.len()),
-            Some(tf!(
-                "{}\n\n{}\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed).",
-                hint, preview
+            Some({
+                let mut m = String::new();
+                if let Some(rel) = &scope3 {
+                    m.push_str(&tf!("Scope: {}", format!("{rel}/")));
+                    m.push_str("\n\n");
+                }
+                m.push_str(&tf!(
+                    "{}\n\n{}\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed).",
+                    hint, preview
+                ));
+                m
+            }),
+            Some((
+                String::new(),
+                t!("Commit message (e.g. scope: action + result)").into(),
             )),
             vec![
                 prompt::Choice {
@@ -3510,7 +3599,7 @@ impl Render for GitPanelWindow {
     }
 }
 
-pub fn open(repo: PathBuf, cx: &mut App) {
+pub fn open(repo: PathBuf, base: PathBuf, cx: &mut App) {
     let bounds = WindowBounds::centered(size(px(1280.), px(860.)), cx);
     let options = WindowOptions {
         window_bounds: Some(bounds),
@@ -3521,7 +3610,8 @@ pub fn open(repo: PathBuf, cx: &mut App) {
     match cx.open_window(options, move |window, cx| {
         window.set_window_title(t!("Git operations panel"));
         let repo = repo.clone();
-        let view = cx.new(move |cx| GitPanel::new(repo, cx));
+        let base = base.clone();
+        let view = cx.new(move |cx| GitPanel::new(repo, base, cx));
         cx.new(|_| GitPanelWindow { view })
     }) {
         Ok(_) => {}

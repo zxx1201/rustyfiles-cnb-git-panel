@@ -20,7 +20,7 @@ fn refresh(view: &View, cx: &mut App) {
 }
 
 /// Pull / Push / Sync / Fetch menu. The remote is asked for first, off the interface's thread (through WSL that takes a while).
-pub fn sync_menu(view: View, root: PathBuf, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub fn sync_menu(view: View, root: PathBuf, current: Option<PathBuf>, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let handle = window.window_handle();
     let task = cx.background_executor().spawn({
         let root = root.clone();
@@ -28,13 +28,13 @@ pub fn sync_menu(view: View, root: PathBuf, ahead: u32, behind: u32, pos: Point<
     });
     cx.spawn(async move |cx| {
         let remote = task.await;
-        let _ = cx.update_window(handle, |_, window, cx| show_sync_menu(view, root, remote, ahead, behind, pos, window, cx));
+        let _ = cx.update_window(handle, |_, window, cx| show_sync_menu(view, root, current, remote, ahead, behind, pos, window, cx));
     })
     .detach();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
+fn show_sync_menu(view: View, root: PathBuf, current: Option<PathBuf>, remote: Option<String>, ahead: u32, behind: u32, pos: Point<Pixels>, window: &mut Window, cx: &mut App) {
     type Op = fn(&Path, &mut dyn FnMut(&str)) -> anyhow::Result<()>;
     let item = |label: &str, icon: L, hint: Option<String>, title: &'static str, op: Op| {
         let (view, root) = (view.clone(), root.clone());
@@ -58,10 +58,11 @@ fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32,
     {
         // 组内扩展：Git 操作面板（状态 / 历史 / 体积 / 规则 / 备份 / 清理）
         let root = root.clone();
+        let base = current.clone().unwrap_or_else(|| root.clone());
         items.push(Item::action(
             "Git 操作面板…",
             MenuIcon::Lucide(L::GitCommitHorizontal),
-            move |_, cx| crate::git_panel_view::open(root.clone(), cx),
+            move |_, cx| crate::git_panel_view::open(root.clone(), base.clone(), cx),
         ));
         items.push(Item::Separator);
     }
@@ -76,8 +77,8 @@ fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32,
         items.push(Item::Separator);
     }
     {
-        let (view, root) = (view.clone(), root.clone());
-        items.push(Item::action(t!("Değişiklikleri kaydet (commit)…"), MenuIcon::Lucide(L::GitCommitHorizontal), move |window, cx| commit_dialog(view.clone(), root.clone(), window, cx)));
+        let (view, root, cur) = (view.clone(), root.clone(), current.clone());
+        items.push(Item::action(t!("Değişiklikleri kaydet (commit)…"), MenuIcon::Lucide(L::GitCommitHorizontal), move |window, cx| commit_dialog(view.clone(), root.clone(), cur.clone(), window, cx)));
     }
     {
         let (view, root, current) = (view.clone(), root.clone(), remote.clone());
@@ -105,9 +106,15 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
 
 /// "Commit changes…": 默认提交当前文件夹的全部改动，并可切换 addv / addxilinx / addgaoyun /
 /// addjingwei 等批量 add 方式（类型集来自本机 gitconfig，缺省时用预置类型集补齐）。
-fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
+fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &mut Window, cx: &mut App) {
     let modes = rf_gitops::ops::add_modes(&rf_gitops::ops::read_gitconfig_alias());
     let addv = modes.first().cloned();
+    // 当前文件夹相对仓库根（`/` 分隔）；在仓库根打开时为空，提交范围退回仓库根。
+    let scope = current
+        .as_deref()
+        .and_then(|c| c.strip_prefix(&root).ok())
+        .map(|r| r.to_string_lossy().replace('\\', "/"))
+        .filter(|r| !r.is_empty());
     // 两行选项，避免一行塞八个分段按钮被对话框裁掉：
     // 行1 = 加入方式（默认「当前文件夹全部改动」），行2 = 平台类型集（默认不切换）。
     let row1 = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -118,12 +125,13 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         platform_options.push(short_name(&m.name).into());
     }
 
-    let preview = "将执行（按所选组合）：\n· 当前文件夹全部改动：git add -- .\n· addv：git add -- \"*.v\" \"*.sv\" …（全部类型集）\n· 平台类型集：git add -- 该集合的 *.扩展名\n然后：git commit -m \"<提交说明>\"\n\n（选了平台类型集时以它为准；完整命令行会在任务开始时原样显示；.gitignore 白名单之外的文件不会被加入）";
+    let preview = "将执行（按所选组合）：\n· 当前文件夹及子目录的全部改动：git add -- <当前文件夹>/\n· addv：按白名单类型加入有改动的文件\n· 平台类型集：按该集合的类型加入有改动的文件\n然后：git commit -m \"<提交说明>\"\n\n（选了平台类型集时以它为准；完整命令行会在任务开始时原样显示；.gitignore 白名单之外的文件不会被加入）";
 
     let (view2, root2) = (view.clone(), root.clone());
     let addv2 = addv.clone();
     let platforms2 = platforms.clone();
     let (s1, s2) = (row1.clone(), row2.clone());
+    let scope2 = scope.clone();
     let go = Button::new(t!("Kaydet"), Kind::Primary, move |msg, _, cx| {
         let msg = msg.unwrap_or_default().trim().to_string();
         if msg.is_empty() {
@@ -131,10 +139,16 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
         }
         let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
             Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
-            None if s1.get() == 0 => rf_gitops::ops::AddSpec::All,
+            None if s1.get() == 0 => match &scope2 {
+                Some(rel) => rf_gitops::ops::AddSpec::Folder(rel.clone()),
+                None => rf_gitops::ops::AddSpec::All,
+            },
             None => match &addv2 {
                 Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
-                None => rf_gitops::ops::AddSpec::All,
+                None => match &scope2 {
+                    Some(rel) => rf_gitops::ops::AddSpec::Folder(rel.clone()),
+                    None => rf_gitops::ops::AddSpec::All,
+                },
             },
         };
         let plan = rf_gitops::ops::plan_commit_with(&add, &msg, false);
@@ -143,9 +157,10 @@ fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
     });
     prompt::show_with(
         t!("Değişiklikleri kaydet"),
-        Some(format!(
-            "默认提交当前文件夹（仓库根）里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"
-        )),
+        Some(match &scope {
+            Some(rel) => format!("默认提交当前文件夹 {rel}/ 及子目录里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"),
+            None => format!("默认提交当前文件夹（仓库根）里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"),
+        }),
         Some((String::new(), t!("Örneğin: Kapak resmi güncellendi").to_string())),
         vec![
             prompt::Choice {

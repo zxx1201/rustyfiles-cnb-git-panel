@@ -406,20 +406,56 @@ pub fn plan_add(paths: &[String]) -> Plan {
     p
 }
 
-/// 按白名单类型批量 add（等价 `addv`）：`git add -- "*.v" "*.sv"`。
+/// 按白名单类型批量 add（等价 `addv`）：每个类型一条 `git add -- "*.v"`。
+///
+/// 不能把所有类型塞进一条命令：类型集里只要有一个扩展名在当前工作区没有任何文件，
+/// `git add` 就会 `fatal: pathspec '*.x' did not match any files` 并整体失败，
+/// 一个文件也不会进暂存区。逐条执行时把"没有该类型的文件"当作可选失败跳过。
 pub fn plan_add_types(types: &BTreeSet<String>) -> Plan {
     let mut p = Plan::new("按类型批量加入暂存区", Danger::Normal).affect(format!(
         "{} 类扩展名：{}",
         types.len(),
         types.iter().cloned().collect::<Vec<_>>().join(" ")
     ));
-    p.commands.push(Cmd::new(
-        std::iter::once("add".to_string())
-            .chain(std::iter::once("--".to_string()))
-            .chain(types.iter().map(|t| format!("*.{t}"))),
-        "按扩展名匹配整个工作区（任何深度）",
-    ));
+    for ty in types {
+        p.commands.push(
+            Cmd::new(
+                ["add".to_string(), "--".to_string(), format!("*.{ty}")],
+                "按扩展名匹配整个工作区（任何深度）；这个类型没有文件时跳过",
+            )
+            .optional(),
+        );
+    }
     p
+}
+
+/// 当前状态清单里扩展名属于 `types` 的文件（`/` 分隔的仓库相对路径）。
+///
+/// 面板用它把"白名单批量 add"变成一条精确的 `git add -- <文件…>`：先按清单挑文件，
+/// 就不会因为某个扩展名没有文件而让整条命令失败。
+pub fn paths_of_types(entries: &[status::Entry], types: impl IntoIterator<Item = impl AsRef<str>>) -> Vec<String> {
+    let exts: BTreeSet<String> = types
+        .into_iter()
+        .map(|t| t.as_ref().trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if exts.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = entries
+        .iter()
+        .filter(|e| e.kind != EntryKind::Ignored)
+        .filter(|e| {
+            std::path::Path::new(&e.path)
+                .extension()
+                .and_then(|x| x.to_str())
+                .is_some_and(|x| exts.contains(&x.to_ascii_lowercase()))
+        })
+        .map(|e| e.path.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 pub fn plan_unstage(paths: &[String]) -> Plan {
@@ -441,8 +477,13 @@ pub fn plan_commit(message: &str, paths: &[String], no_verify: bool) -> Plan {
 /// 提交时"怎么把文件加入暂存区"。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddSpec {
-    /// 当前文件夹里的全部改动（`git add -- .`）；`.gitignore` 白名单之外的文件不会被加入。
+    /// 仓库根里的全部改动（`git add -- .`）；`.gitignore` 白名单之外的文件不会被加入。
     All,
+    /// 面板打开时所在文件夹及其子目录（`git add -- <folder>`）。
+    ///
+    /// 提交默认只作用于当前文件夹：在 `prj/xxx/BIT` 里打开面板时，不该把仓库里
+    /// 别的工程一起提交。
+    Folder(String),
     /// 按扩展名批量加入（等价 `addv` / `addxilinx` / `addgaoyun` / `addjingwei` 别名）。
     Types(Vec<String>),
     /// 明确勾选的文件。
@@ -491,17 +532,30 @@ pub fn plan_commit_with(add: &AddSpec, message: &str, no_verify: bool) -> Plan {
                 ["add", "--", "."],
                 "把当前文件夹里的所有改动加入暂存区（.gitignore 白名单之外的文件不会被加入）",
             )),
-        AddSpec::Types(types) => p
-            .affect(format!(
+        AddSpec::Folder(dir) => p
+            .affect(format!("当前文件夹 {dir}/（含子目录）里的全部改动"))
+            .cmd(Cmd::new(
+                ["add".to_string(), "--".to_string(), dir.clone()],
+                "只把当前文件夹及其子目录里的改动加入暂存区",
+            )),
+        AddSpec::Types(types) => {
+            let mut q = p.affect(format!(
                 "按类型批量加入：{}",
                 types.iter().map(|t| format!("*.{t}")).collect::<Vec<_>>().join(" ")
-            ))
-            .cmd(Cmd::new(
-                std::iter::once("add".to_string())
-                    .chain(std::iter::once("--".to_string()))
-                    .chain(types.iter().map(|t| format!("*.{t}"))),
-                "按扩展名匹配整个工作区（任何深度），等价于 addv 系别名",
-            )),
+            ));
+            // One command per type: a type with no files would make a single combined `git add`
+            // fail with "pathspec ... did not match any files" and stage nothing.
+            for ty in types {
+                q.commands.push(
+                    Cmd::new(
+                        ["add".to_string(), "--".to_string(), format!("*.{ty}")],
+                        "按扩展名匹配整个工作区（任何深度）；这个类型没有文件时跳过",
+                    )
+                    .optional(),
+                );
+            }
+            q
+        }
         AddSpec::Paths(paths) => p
             .affect(format!(
                 "勾选的 {} 个文件",
@@ -1647,7 +1701,27 @@ mod tests {
             "备份: demo",
             false,
         );
-        assert!(types.commands_text().contains("git add -- \"*.v\" \"*.sv\""));
+        // one command per type, so a type with no files cannot fail the whole add
+        assert!(types.commands_text().contains("git add -- \"*.v\""));
+        assert!(types.commands_text().contains("git add -- \"*.sv\""));
+        assert!(types.commands.iter().all(|c| c.args[0] != "add" || c.optional));
+
+        // the panel opened in a subfolder stages only that folder, not the whole repository
+        let folder = plan_commit_with(&AddSpec::Folder("prj/BIT".into()), "备份: demo", false);
+        assert!(folder.commands_text().contains("git add -- prj/BIT"));
+        assert!(!folder.commands_text().contains("git add -- ."));
+    }
+
+    #[test]
+    fn paths_of_types_skips_ignored_and_other_types() {
+        let entries = vec![
+            status::Entry { path: "a/top.v".into(), kind: EntryKind::Modified },
+            status::Entry { path: "b/old.V".into(), kind: EntryKind::Deleted },
+            status::Entry { path: "a/notes.txt".into(), kind: EntryKind::Untracked },
+            status::Entry { path: "a/drop.v".into(), kind: EntryKind::Ignored },
+        ];
+        let types: BTreeSet<String> = ["v".to_string(), "sv".to_string()].into_iter().collect();
+        assert_eq!(paths_of_types(&entries, &types), vec!["a/top.v", "b/old.V"]);
     }
 
     #[test]
