@@ -545,11 +545,11 @@ mod tests {
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");
         assert_eq!(pct(53.), "53%");
-        // The Git panel's texts: a Chinese key, English from EN, values filled by tf.
-        assert_eq!(t("状态"), "Status");
+        // The Git panel's texts: the key is the English text, values are filled by tf.
+        assert_eq!(t("Status"), "Status");
         assert_eq!(
             tf(
-                "已复制 {} 个源目录到 {}/（复制完成，开始执行 git 命令）",
+                "Copied {} source folders to {}/ (copy done, running the git commands)",
                 &["2".to_string(), "bak".to_string()]
             ),
             "Copied 2 source folders to bak/ (copy done, running the git commands)"
@@ -610,8 +610,8 @@ mod tests {
                 "{n} 小时前"
             );
             assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
-            // 面板的中文键在中文界面里原样显示
-            assert_eq!(t("状态"), "状态");
+            // 面板的英文键在中文界面里显示中文
+            assert_eq!(t("Status"), "状态");
             // 英文键的那批（英文就是键），中文来自 zh-Hans 表
             assert_eq!(t("Workspace diff · {}"), "工作区差异 · {}");
             assert_eq!(tf("Scan failed: {}", &["x".to_string()]), "扫描失败：x");
