@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/rf-core", "crates/rf-win", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "tools/gpustress"]
+members = ["crates/rf-core", "crates/rf-win", "crates/rf-glass", "crates/rf-linux", "crates/rf-app", "crates/rf-nearby", "crates/rf-archive", "crates/rf-dialog", "crates/rf-shellguard", "crates/rf-elevate", "crates/rf-launcher", "crates/rf-player", "crates/rustdecoder", "crates/rf-jxl", "crates/rf-convert", "crates/rf-gitops", "tools/gpustress"]
 # The macOS app (Swift in macos/, its Rust bridge in crates/rf-mac) is built on the Mac only, as a workspace of its own.
 exclude = ["crates/rf-mac", "macos", "vendor/velopack"]
 
@@ -12,6 +12,7 @@ publish = false
 
 [workspace.dependencies]
 rf-core = { path = "crates/rf-core" }
+rf-gitops = { path = "crates/rf-gitops" }
 rf-win = { path = "crates/rf-win" }
 rf-glass = { path = "crates/rf-glass" }
 libc = "0.2"

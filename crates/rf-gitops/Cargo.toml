@@ -1,0 +1,10 @@
+[package]
+name = "rf-gitops"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "CNB Git 仓库管理：体积统计、状态解析、白名单规则审计（M1 只读层）"
+
+[dependencies]
+anyhow.workspace = true

@@ -7382,6 +7382,7 @@ dependencies = [
  "rf-core",
  "rf-dialog",
  "rf-elevate",
+ "rf-gitops",
  "rf-nearby",
  "rf-player",
  "rf-win",
@@ -7487,6 +7488,13 @@ dependencies = [
  "embed-resource",
  "rayon",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "rf-gitops"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]
