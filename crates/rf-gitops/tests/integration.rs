@@ -313,15 +313,84 @@ fn backup_precheck_reports_filter_and_big_files() {
         "main",
         "bak-test",
         &limits,
+        None,
     )
     .unwrap();
     assert_eq!(pc.files, 3);
     assert_eq!(pc.ignored, 1, "noise.log 应被白名单忽略");
     assert_eq!(pc.upload, 2);
+    // 单源直接落在目标目录下，不再套一层源名
+    assert!(pc.upload_paths.iter().any(|p| p == "backup/rtl/a.v"), "{:?}", pc.upload_paths);
+    assert_eq!(pc.upload_bytes, 30);
     assert_eq!(pc.big.len(), 1, "big.bin 超过 15 字节阈值");
     assert!(pc.big[0].0.contains("big.bin"));
     assert!(pc.commands[0].contains("git add -- backup"));
     assert!(pc.strong.iter().any(|s| s.contains("单文件")));
+}
+
+#[test]
+fn backup_precheck_uses_the_temporary_filter() {
+    use rf_gitops::ops;
+
+    let repo = TempRepo::new("precheck-temp-filter");
+    repo.write(".gitignore", b"*.log\n");
+    repo.commit("base");
+    let src = repo.path().join("proj");
+    std::fs::create_dir_all(src.join("rtl/.cache")).unwrap();
+    std::fs::write(src.join("rtl/a.v"), b"0123456789").unwrap();
+    std::fs::write(src.join("rtl/b.txt"), b"notes").unwrap();
+    std::fs::write(src.join("rtl/.cache/x.v"), b"cached").unwrap();
+
+    let filter = ops::BackupFilter {
+        types: ["v".to_string()].into_iter().collect(),
+        ignored_dirs: ["cache".to_string()].into_iter().collect(),
+    };
+    let pc = ops::precheck_backup_with(
+        &repo.git,
+        repo.path(),
+        &[(src, "proj".to_string())],
+        "backup",
+        "main",
+        "bak-t",
+        &ops::Limits::default(),
+        Some(&filter),
+    )
+    .unwrap();
+    assert_eq!(pc.files, 3);
+    assert_eq!(pc.upload, 1, "只有 rtl/a.v 通过临时规则");
+    assert_eq!(pc.upload_paths, vec!["backup/rtl/a.v"]);
+    assert_eq!(pc.ignored, 2);
+    assert!(pc.ignored_top.iter().any(|(why, _)| why.contains("cache")));
+    assert!(pc.ignored_top.iter().any(|(why, _)| why.contains(".txt")));
+}
+
+#[test]
+fn copy_sources_filtered_only_copies_upload_files() {
+    use rf_gitops::ops;
+
+    let repo = TempRepo::new("copy-filtered");
+    let src = temp_dir("copy-filtered-src");
+    std::fs::create_dir_all(src.join("rtl/.cache")).unwrap();
+    std::fs::write(src.join("rtl/a.v"), b"module a; endmodule\n").unwrap();
+    std::fs::write(src.join("rtl/b.txt"), b"notes\n").unwrap();
+    std::fs::write(src.join("rtl/.cache/x.v"), b"cached\n").unwrap();
+
+    let only: std::collections::BTreeSet<String> =
+        ["backup/rtl/a.v".to_string()].into_iter().collect();
+    let copied = ops::copy_sources_filtered(
+        repo.path(),
+        &[(src.clone(), "proj".to_string())],
+        "backup",
+        Some(&only),
+    )
+    .unwrap();
+    assert_eq!(copied.len(), 1);
+    assert!(repo.path().join("backup/rtl/a.v").is_file());
+    assert!(!repo.path().join("backup/rtl/b.txt").exists());
+    assert!(!repo.path().join("backup/rtl/.cache").exists());
+    assert!(!repo.path().join("backup/proj").exists(), "单源不再套源名目录");
+
+    let _ = std::fs::remove_dir_all(&src);
 }
 
 #[test]
@@ -348,6 +417,7 @@ fn backup_precheck_respects_negated_whitelist() {
         "main",
         "bak-t",
         &ops::Limits::default(),
+        None,
     )
     .unwrap();
     assert_eq!(pc.files, 2);
@@ -451,7 +521,8 @@ fn backup_chain_copies_commits_tags_and_pushes() {
 
     let copied = ops::copy_sources(repo.path(), &[(src.clone(), "proj".to_string())], "bak").unwrap();
     assert_eq!(copied.len(), 1, "应复制出一个顶层目录");
-    assert!(repo.path().join("bak/proj/rtl/a.v").is_file());
+    // 单源直接落在目标目录下，不再套一层源名
+    assert!(repo.path().join("bak/rtl/a.v").is_file());
 
     let tag = "bak-20261216-0000-chain";
     let message = "备份: bak chain";
@@ -462,7 +533,7 @@ fn backup_chain_copies_commits_tags_and_pushes() {
 
     // 只有白名单文件进了库
     let files = repo.git.text(repo.path(), &["ls-files"]).unwrap();
-    assert!(files.lines().any(|l| l == "bak/proj/rtl/a.v"));
+    assert!(files.lines().any(|l| l == "bak/rtl/a.v"));
     assert!(!files.contains("noise.log"), "被忽略的文件不能入库：{files}");
 
     // 提交、tag、远端分支与 tag 都在
@@ -613,7 +684,7 @@ fn backup_chain_stops_on_non_fast_forward_push() {
         .text(repo.path(), &["diff", "--cached", "--name-only"])
         .unwrap();
     assert!(
-        staged.contains("bak/proj/rtl/a.v"),
+        staged.contains("bak/rtl/a.v"),
         "撤销提交后文件必须仍在暂存区：{staged}"
     );
     let tag_after = repo.git.text(repo.path(), &["tag", "-l", tag]).unwrap();

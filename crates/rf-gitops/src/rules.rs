@@ -176,19 +176,158 @@ pub fn parse_alias_types(gitconfig: &str, alias: &str) -> BTreeSet<String> {
             }
             in_alias = true;
             value.push_str(trimmed);
-            // 单行写法（本项目实际情况）：立刻结束
-            if value.trim_end().ends_with('"') {
+            // 单行写法（本项目实际情况）：引号已配对，立刻结束
+            if !quotes_open(&value) {
                 break;
             }
             continue;
         }
         value.push_str(trimmed);
-        if value.trim_end().ends_with('"') {
+        if !quotes_open(&value) {
             break;
         }
     }
     extract_wildcards(&value, &mut out);
     out
+}
+
+/// 字符串里的引号是否还没配对（忽略 `\"` 转义）；用于拼接多行 gitconfig 别名值。
+fn quotes_open(s: &str) -> bool {
+    let mut open = false;
+    let mut esc = false;
+    for c in s.chars() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        match c {
+            '\\' => esc = true,
+            '"' => open = !open,
+            _ => {}
+        }
+    }
+    open
+}
+
+/// `~/.gitconfig` 的 `[alias]` 段里是否已有同名别名（不管是否带通配扩展名）。
+///
+/// 新建类型集前用它拦住重名，避免把 `st = status` 这类普通别名覆盖掉。
+pub fn alias_exists(gitconfig: &str, alias: &str) -> bool {
+    let mut in_alias = false;
+    let mut open_value: Option<String> = None;
+    for raw in gitconfig.lines() {
+        let trimmed = raw.trim();
+        if let Some(value) = open_value.as_mut() {
+            value.push('\n');
+            value.push_str(trimmed);
+            if !quotes_open(value) {
+                open_value = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_alias = trimmed.eq_ignore_ascii_case("[alias]");
+            continue;
+        }
+        if !in_alias {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=') {
+            if name.trim() == alias {
+                return true;
+            }
+            if quotes_open(value) {
+                open_value = Some(value.to_string());
+            }
+        }
+    }
+    false
+}
+
+/// 列出 `~/.gitconfig` 的 `[alias]` 段里所有带通配扩展名（`*.ext`）的别名类型集，`addv` 排最前。
+///
+/// 不带通配扩展名的普通别名（`st = status` 之类）不算类型集。多行别名值（续行反斜杠）按引号
+/// 是否配对拼接后再抽取扩展名。
+pub fn list_alias_sets(gitconfig: &str) -> Vec<(String, BTreeSet<String>)> {
+    let mut out: Vec<(String, BTreeSet<String>)> = Vec::new();
+    let mut in_alias = false;
+    let mut cur: Option<(String, String)> = None;
+    let flush = |cur: &mut Option<(String, String)>, out: &mut Vec<(String, BTreeSet<String>)>| {
+        if let Some((name, value)) = cur.take() {
+            let mut set = BTreeSet::new();
+            extract_wildcards(&value, &mut set);
+            if !set.is_empty() {
+                out.push((name, set));
+            }
+        }
+    };
+    for raw in gitconfig.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') {
+            flush(&mut cur, &mut out);
+            in_alias = trimmed.eq_ignore_ascii_case("[alias]");
+            continue;
+        }
+        if !in_alias {
+            continue;
+        }
+        // 还在引号里：续行拼到当前值上。
+        if let Some((_, value)) = cur.as_mut()
+            && quotes_open(value)
+        {
+            value.push('\n');
+            value.push_str(trimmed);
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((name, value)) = trimmed.split_once('=') {
+            let name = name.trim();
+            if is_valid_alias_name(name) {
+                flush(&mut cur, &mut out);
+                cur = Some((name.to_string(), value.to_string()));
+                continue;
+            }
+        }
+        if let Some((_, value)) = cur.as_mut() {
+            value.push('\n');
+            value.push_str(trimmed);
+        }
+    }
+    flush(&mut cur, &mut out);
+    // `addv` 排最前（提交对话框第一行用它），其余保持文件里的顺序。
+    out.sort_by_key(|(name, _)| if name == "addv" { 0 } else { 1 });
+    out
+}
+
+/// 判断备份文件是否被过滤规则忽略：返回原因；`None` 表示放行。
+///
+/// 规则与 `.gitignore` 白名单段一致：任一目录名包含 `.<name>`（即 `**/*.<name>*/`）就忽略；
+/// 文件扩展名（大小写不敏感；`.gitignore` 这类点开头文件也算扩展名 `gitignore`）必须在
+/// `types` 里。
+pub fn filter_reason(rel: &str, types: &BTreeSet<String>, ignored_dirs: &BTreeSet<String>) -> Option<String> {
+    let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return Some("空路径".to_string());
+    };
+    for d in dirs {
+        let lower = d.to_lowercase();
+        for name in ignored_dirs {
+            let n = name.trim().trim_start_matches('.').to_lowercase();
+            if !n.is_empty() && lower.contains(&format!(".{n}")) {
+                return Some(format!("目录名含 .{name}"));
+            }
+        }
+    }
+    let ext = match file.rfind('.') {
+        Some(i) if i + 1 < file.len() => file[i + 1..].to_lowercase(),
+        _ => return Some("无扩展名".to_string()),
+    };
+    if !types.iter().any(|t| t.trim_start_matches('.').eq_ignore_ascii_case(&ext)) {
+        return Some(format!("类型 .{ext} 不在白名单"));
+    }
+    None
 }
 
 /// 从任意文本中抽取 `*.ext` 形式的扩展名。
@@ -358,6 +497,48 @@ pub fn write_gitignore_types(text: &str, types: &BTreeSet<String>) -> String {
     out
 }
 
+/// 把忽略文件夹名集合写回 `.gitignore`：只替换 `**/*.<name>*/` 这些行，其余行原样保留。
+pub fn write_gitignore_dirs(text: &str, dirs: &BTreeSet<String>) -> String {
+    let mut out = String::new();
+    let mut inserted = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.strip_prefix("**/")
+            .and_then(|r| r.strip_prefix("*."))
+            .and_then(|r| r.strip_suffix("*/"))
+            .is_some()
+        {
+            if !inserted {
+                for d in dirs {
+                    out.push_str(&format!("**/*.{d}*/\n"));
+                }
+                inserted = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !inserted && !dirs.is_empty() {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.trim().is_empty() {
+            out.push_str("\n# 递归忽略所有包含指定名称的文件夹\n");
+        }
+        for d in dirs {
+            out.push_str(&format!("**/*.{d}*/\n"));
+        }
+    }
+    out
+}
+
+/// 同时写回 `.gitignore` 的类型集与忽略文件夹名集合。
+pub fn write_gitignore(text: &str, types: &BTreeSet<String>, dirs: &BTreeSet<String>) -> String {
+    let t = write_gitignore_types(text, types);
+    write_gitignore_dirs(&t, dirs)
+}
+
 /// 把类型集写回 `pre-commit` 的 `allowed_extensions=( ... )` 段；找不到该段时追加到末尾。
 pub fn write_precommit_types(text: &str, types: &BTreeSet<String>) -> String {
     let mut out = String::new();
@@ -397,7 +578,8 @@ pub fn write_alias_types(text: &str, alias: &str, types: &BTreeSet<String>) -> S
     let rendered = render_alias(alias, types);
     let lines: Vec<&str> = text.lines().collect();
 
-    // 1. 已有同名别名：整行替换（别名必须是单行）。
+    // 1. 已有同名别名：整段替换。多行别名（续行反斜杠/引号跨行）必须连续行一起删掉，
+    //    只换第一行会留下孤立的续行，把 ~/.gitconfig 写坏。
     if let Some(ix) = lines.iter().position(|line| {
         let t = line.trim();
         !t.starts_with('[')
@@ -405,8 +587,21 @@ pub fn write_alias_types(text: &str, alias: &str, types: &BTreeSet<String>) -> S
                 .map(|rest| rest.trim_start().starts_with('='))
                 .unwrap_or(false)
     }) {
-        let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        out[ix] = rendered.trim_end_matches('\n').to_string();
+        let mut end = ix;
+        let mut combined = String::new();
+        loop {
+            combined.push_str(lines[end]);
+            combined.push('\n');
+            let continues = quotes_open(&combined) || lines[end].trim_end().ends_with('\\');
+            end += 1;
+            if !continues || end >= lines.len() || lines[end].trim_start().starts_with('[') {
+                break;
+            }
+        }
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        out.extend(lines[..ix].iter().map(|s| s.to_string()));
+        out.push(rendered.trim_end_matches('\n').to_string());
+        out.extend(lines[end..].iter().map(|s| s.to_string()));
         let mut s = out.join("\n");
         s.push('\n');
         return s;
@@ -610,6 +805,22 @@ mod tests {
     }
 
     #[test]
+    fn replaces_multiline_alias_without_leaving_continuation_lines() {
+        let cfg = "[alias]\n\taddv = \"!f() { \\\n\t\techo \\\"hi\\\"; \\\n\t}; f\"\n\taddxilinx = \"!f() { find '*.v' }; f\"\n[core]\n\tautocrlf = false\n";
+        let types: BTreeSet<String> = ["v", "xdc"].iter().map(|s| s.to_string()).collect();
+        let out = write_alias_types(cfg, "addv", &types);
+        assert!(!out.contains("hi"), "续行必须一起删掉：{out}");
+        assert!(out.contains("addxilinx"), "其它别名不能受影响：{out}");
+        assert!(out.contains("[core]"));
+        assert_eq!(out.matches("addv = ").count(), 1);
+        let sets = list_alias_sets(&out);
+        assert_eq!(sets.len(), 2);
+        assert_eq!(sets[0].0, "addv");
+        assert!(sets[0].1.contains("xdc"));
+        assert_eq!(parse_alias_types(&out, "addv"), sets[0].1);
+    }
+
+    #[test]
     fn preset_counts_and_uniqueness() {
         assert_eq!(XILINX_TYPES.len(), 35);
         let uniq: BTreeSet<&str> = XILINX_TYPES.iter().copied().collect();
@@ -618,5 +829,49 @@ mod tests {
         assert!(preset("addjingwei").is_some());
         assert!(is_valid_alias_name("addgaoyun"));
         assert!(!is_valid_alias_name("-add"));
+    }
+
+    #[test]
+    fn lists_alias_sets_from_a_multiline_gitconfig() {
+        let cfg = "[user]\n\tname = t\n[alias]\n\tst = status\n\taddxilinx = \"!f() { \\\n\t\tfind \\\"$1\\\" -iname '*.v' -o -iname '*.xdc' ; \\\n\t\tcount=$(find \\\"$1\\\" -iname '*.v'); \\\n\t}; f\"\n\taddv = \"!f() { find '*.sv' }; f\"\n[core]\n\tautocrlf = false\n";
+        let sets = list_alias_sets(cfg);
+        // 普通别名不算类型集；addv 排最前；多行别名的扩展名都收进来
+        let names: Vec<&str> = sets.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["addv", "addxilinx"]);
+        assert_eq!(sets[1].1.len(), 2);
+        assert!(sets[1].1.contains("xdc"));
+        assert!(list_alias_sets("[alias]\n\tst = status\n").is_empty());
+        assert!(alias_exists(cfg, "st"));
+        assert!(alias_exists(cfg, "addxilinx"));
+        assert!(!alias_exists(cfg, "addmyplat"));
+    }
+
+    #[test]
+    fn filter_reason_matches_dirs_and_types() {
+        let types: BTreeSet<String> = ["v", "gitignore"].iter().map(|s| s.to_string()).collect();
+        let dirs: BTreeSet<String> = ["Xil", "cache"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(filter_reason("proj/rtl/a.v", &types, &dirs), None);
+        assert_eq!(filter_reason("proj/.gitignore", &types, &dirs), None);
+        assert!(filter_reason("proj/rtl/.cache/a.v", &types, &dirs).unwrap().contains("cache"));
+        assert!(filter_reason("proj/foo.Xil/x.v", &types, &dirs).unwrap().contains("Xil"));
+        assert!(filter_reason("proj/rtl/b.txt", &types, &dirs).unwrap().contains(".txt"));
+        assert!(filter_reason("proj/README", &types, &dirs).is_some());
+    }
+
+    #[test]
+    fn writes_ignored_folder_names_back() {
+        let text = "*\n!*/\n!**/*.v\n\n# 递归忽略\n**/*.Xil*/\n**/*.cache*/\n*.xml\n";
+        let dirs: BTreeSet<String> = ["Xil", "gen"].iter().map(|s| s.to_string()).collect();
+        let out = write_gitignore_dirs(text, &dirs);
+        assert!(out.contains("**/*.Xil*/\n**/*.gen*/\n"));
+        assert!(!out.contains("**/*.cache*/"));
+        assert!(out.contains("*.xml\n"));
+        assert_eq!(out.matches("**/*.Xil*/").count(), 1);
+        // 原文件没有忽略行时追加在末尾
+        let out2 = write_gitignore_dirs("!**/*.v\n", &dirs);
+        assert!(out2.contains("**/*.Xil*/\n**/*.gen*/\n"));
+        // 清空全部忽略行
+        let out3 = write_gitignore_dirs("!**/*.v\n**/*.Xil*/\n", &BTreeSet::new());
+        assert!(!out3.contains("Xil"));
     }
 }

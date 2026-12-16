@@ -490,36 +490,26 @@ pub enum AddSpec {
     Paths(Vec<String>),
 }
 
-/// 一套可切换的批量 add 方式。
+/// 一套可切换的批量 add 方式（来自 `~/.gitconfig` 里真实存在的别名）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddMode {
-    /// 别名名（`addv` / `addxilinx` / …）。
+    /// 别名名（`addv` / `addxilinx` / …），界面直接显示它，不再翻译成中文短名。
     pub name: String,
-    /// 界面上的一句话说明。
-    pub label: String,
     pub types: Vec<String>,
 }
 
-/// 列出可切换的批量 add 方式。
+/// 列出 `~/.gitconfig` 里真实存在的别名类型集（带 `*.ext` 的别名）。
 ///
-/// 优先用本机 `~/.gitconfig` 里**真实存在**的别名类型集；某个别名没配时用预置类型集补齐，
-/// 这样界面上永远能切换（并能在提示里说明"本机未配置，将按预置类型集执行"）。
+/// 不再用预置类型集补齐：`.gitconfig` 里没有的别名，提交对话框就不显示，避免选了却执行不了。
+/// `addv` 排在最前（加入方式第一行用它）。
 pub fn add_modes(gitconfig: &str) -> Vec<AddMode> {
-    let mut out = Vec::new();
-    for p in crate::rules::PRESETS {
-        let parsed = crate::rules::parse_alias_types(gitconfig, p.alias);
-        let types: Vec<String> = if parsed.is_empty() {
-            p.types.iter().map(|s| s.to_string()).collect()
-        } else {
-            parsed.into_iter().collect()
-        };
-        out.push(AddMode {
-            name: p.alias.to_string(),
-            label: format!("{}（{} 类）", p.label, types.len()),
-            types,
-        });
-    }
-    out
+    crate::rules::list_alias_sets(gitconfig)
+        .into_iter()
+        .map(|(name, types)| AddMode {
+            name,
+            types: types.into_iter().collect(),
+        })
+        .collect()
 }
 
 /// 带「加入方式」的提交计划。
@@ -1372,6 +1362,10 @@ pub struct BackupPrecheck {
     pub bytes: u64,
     /// 白名单放行、将会入库的文件数。
     pub upload: u64,
+    /// 白名单放行文件的总字节数（只复制这么多）。
+    pub upload_bytes: u64,
+    /// 白名单放行文件的仓库相对路径（`/` 分隔，排序）；复制步骤只复制这些。
+    pub upload_paths: Vec<String>,
     /// 被忽略的文件数。
     pub ignored: u64,
     /// 忽略原因 Top 10：(原因, 数量)。
@@ -1387,6 +1381,26 @@ pub struct BackupPrecheck {
     pub commands: Vec<String>,
     /// 触发强确认的原因。
     pub strong: Vec<String>,
+}
+
+/// 备份时使用的白名单过滤规则（临时覆盖用；不写入 `.gitignore`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupFilter {
+    /// 放行的扩展名（不含点）。
+    pub types: BTreeSet<String>,
+    /// 递归忽略的文件夹名：目录名包含 `.<name>` 即忽略。
+    pub ignored_dirs: BTreeSet<String>,
+}
+
+impl BackupFilter {
+    /// 从仓库 `.gitignore` 的解析结果取默认规则。
+    pub fn from_gitignore(text: &str) -> Self {
+        let wl = crate::rules::parse_gitignore(text);
+        Self {
+            types: wl.types,
+            ignored_dirs: wl.ignored_dirs,
+        }
+    }
 }
 
 pub const BIG_FILE: u64 = 50 * 1024 * 1024;
@@ -1411,10 +1425,13 @@ impl Default for Limits {
     }
 }
 
-/// 预检：不修改仓库，只读文件系统 + `git check-ignore`。
+/// 预检：不修改仓库，只读文件系统（+ 默认规则时用 `git check-ignore`）。
 ///
-/// `sources` 是**已经落到磁盘上的目录**（压缩包由调用方解压到临时目录后传入）。
-/// `target` 是仓库内目标子目录；源目录名会拼在它下面。
+/// `sources` 是**已经落到磁盘上的目录**（压缩包由调用方解压到临时目录后传入），
+/// 每项为（源目录，源名）。只有一个源时内容直接落到 `target` 下；多个源时各自落在
+/// `target/<源名>/` 下，避免多套一层同名目录。
+/// `filter = None` 时按仓库 `.gitignore` 实际生效规则（`git check-ignore`）；`Some` 时用
+/// 界面上的临时白名单规则，不修改 `.gitignore`。
 pub fn precheck_backup(
     git: &Git,
     repo: &Path,
@@ -1423,10 +1440,10 @@ pub fn precheck_backup(
     branch: &str,
     tag: &str,
 ) -> Result<BackupPrecheck> {
-    precheck_backup_with(git, repo, sources, target, branch, tag, &Limits::default())
+    precheck_backup_with(git, repo, sources, target, branch, tag, &Limits::default(), None)
 }
 
-/// [`precheck_backup`] 的可配置阈值版本。
+/// [`precheck_backup`] 的可配置阈值/过滤规则版本。
 #[allow(clippy::too_many_arguments)]
 pub fn precheck_backup_with(
     git: &Git,
@@ -1436,6 +1453,7 @@ pub fn precheck_backup_with(
     branch: &str,
     tag: &str,
     limits: &Limits,
+    filter: Option<&BackupFilter>,
 ) -> Result<BackupPrecheck> {
     let mut pc = BackupPrecheck {
         target: target.trim_matches('/').to_string(),
@@ -1444,24 +1462,38 @@ pub fn precheck_backup_with(
         ..Default::default()
     };
 
-    // 1. 收集文件与仓库相对路径
+    // 1. 收集文件与仓库相对路径（单源直接落 target，多源才各自套源名子目录）
     let mut rels: Vec<(String, u64)> = Vec::new();
+    let single = sources.len() == 1;
     for (dir, name) in sources {
-        let base = PathBuf::from(&pc.target).join(name);
+        let base = if single {
+            PathBuf::from(&pc.target)
+        } else {
+            PathBuf::from(&pc.target).join(name)
+        };
         walk(dir, &base, &mut rels)?;
     }
     pc.files = rels.len() as u64;
     pc.bytes = rels.iter().map(|(_, b)| *b).sum();
 
-    // 2. 白名单过滤：一次 check-ignore --stdin
-    let mut input = String::new();
-    for (rel, _) in &rels {
-        input.push_str(rel);
-        input.push('\n');
-    }
+    // 2. 白名单过滤
     let mut ignored_map: BTreeMap<String, u64> = BTreeMap::new();
     let mut ignored_paths: BTreeSet<String> = BTreeSet::new();
-    if !input.is_empty() {
+    if let Some(f) = filter {
+        // 临时规则：纯按类型集 + 忽略文件夹名判断，结果可预测。
+        for (rel, _) in &rels {
+            if let Some(why) = crate::rules::filter_reason(rel, &f.types, &f.ignored_dirs) {
+                ignored_paths.insert(rel.clone());
+                *ignored_map.entry(why).or_insert(0) += 1;
+            }
+        }
+    } else if !rels.is_empty() {
+        // 默认：一次 check-ignore --stdin，与 `git add` 的实际行为一致。
+        let mut input = String::new();
+        for (rel, _) in &rels {
+            input.push_str(rel);
+            input.push('\n');
+        }
         let out = git.run_with_stdin(
             repo,
             &["check-ignore", "-v", "--no-index", "--stdin"],
@@ -1483,7 +1515,18 @@ pub fn precheck_backup_with(
         }
     }
     pc.ignored = ignored_paths.len() as u64;
-    pc.upload = pc.files - pc.ignored;
+    let mut upload_paths: Vec<String> = Vec::new();
+    let mut upload_bytes = 0u64;
+    for (rel, size) in &rels {
+        if !ignored_paths.contains(rel) {
+            upload_paths.push(rel.clone());
+            upload_bytes += *size;
+        }
+    }
+    upload_paths.sort();
+    pc.upload = upload_paths.len() as u64;
+    pc.upload_bytes = upload_bytes;
+    pc.upload_paths = upload_paths;
     let mut top: Vec<(String, u64)> = ignored_map.into_iter().collect();
     top.sort_by(|a, b| b.1.cmp(&a.1));
     top.truncate(10);
@@ -1499,11 +1542,7 @@ pub fn precheck_backup_with(
     pc.big.truncate(50);
 
     // 4. 预计新增历史占用区间：用本仓库实测压缩比
-    let unpacked: u64 = rels
-        .iter()
-        .filter(|(rel, _)| !ignored_paths.contains(rel))
-        .map(|(_, b)| *b)
-        .sum();
+    let unpacked: u64 = upload_bytes;
     let ratio = repo_pack_ratio(git, repo).unwrap_or(0.35);
     pc.estimate = (
         (unpacked as f64 * ratio * 0.85) as u64,
@@ -1591,7 +1630,8 @@ fn walk(root: &Path, base: &Path, out: &mut Vec<(String, u64)>) -> Result<()> {
 }
 
 /// 备份执行计划（确认卡片之后）。
-/// 把源目录复制进仓库的目标子目录：`<repo>/<target>/<name>/...`。
+/// 把源目录复制进仓库的目标子目录：只有一个源时内容直接落在 `<repo>/<target>/`，
+/// 多个源时各自落在 `<repo>/<target>/<name>/`（不再额外套同名目录）。
 ///
 /// 备份上传的 `git add` 只认仓库工作区里的文件，所以执行前必须先落盘复制。
 /// 返回复制出来的顶层目录（仓库内绝对路径）。
@@ -1600,28 +1640,69 @@ pub fn copy_sources(
     sources: &[(PathBuf, String)],
     target: &str,
 ) -> Result<Vec<PathBuf>> {
+    copy_sources_filtered(repo, sources, target, None)
+}
+
+/// [`copy_sources`] 的过滤版本：`only = Some(集合)` 时只复制集合里的仓库相对路径
+/// （预检算出的白名单放行文件），其余文件不复制进仓库。
+pub fn copy_sources_filtered(
+    repo: &Path,
+    sources: &[(PathBuf, String)],
+    target: &str,
+    only: Option<&BTreeSet<String>>,
+) -> Result<Vec<PathBuf>> {
+    let single = sources.len() == 1;
     let mut copied = Vec::new();
     for (src, name) in sources {
         if !src.is_dir() {
             continue;
         }
-        let dest = repo.join(target).join(name);
-        copy_dir(src, &dest)?;
+        let dest_rel = if single {
+            target.trim_matches('/').to_string()
+        } else {
+            format!("{}/{}", target.trim_matches('/'), name.trim_matches('/'))
+        };
+        let dest = repo.join(&dest_rel);
+        std::fs::create_dir_all(&dest)
+            .with_context(|| format!("创建目录失败：{}", dest.display()))?;
+        copy_dir_filtered(src, src, &dest, &dest_rel, only)?;
         copied.push(dest);
     }
     Ok(copied)
 }
 
-fn copy_dir(src: &Path, dest: &Path) -> Result<()> {
-    std::fs::create_dir_all(dest)
-        .with_context(|| format!("创建目录失败：{}", dest.display()))?;
-    for entry in std::fs::read_dir(src).with_context(|| format!("读取失败：{}", src.display()))? {
+fn copy_dir_filtered(
+    root: &Path,
+    dir: &Path,
+    dest: &Path,
+    dest_rel: &str,
+    only: Option<&BTreeSet<String>>,
+) -> Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("读取失败：{}", dir.display()))? {
         let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
         let from = entry.path();
         let to = dest.join(entry.file_name());
         if from.is_dir() {
-            copy_dir(&from, &to)?;
+            copy_dir_filtered(root, &from, &to, dest_rel, only)?;
         } else if from.is_file() {
+            if let Some(allowed) = only {
+                let inside = from
+                    .strip_prefix(root)
+                    .unwrap_or(&from)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let rel = format!("{dest_rel}/{inside}");
+                if !allowed.contains(&rel) {
+                    continue;
+                }
+            }
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("创建目录失败：{}", parent.display()))?;
+            }
             std::fs::copy(&from, &to)
                 .with_context(|| format!("复制失败：{} → {}", from.display(), to.display()))?;
         }
@@ -1725,14 +1806,14 @@ mod tests {
     }
 
     #[test]
-    fn add_modes_cover_every_preset() {
-        let modes = add_modes("");
+    fn add_modes_come_from_the_gitconfig_that_exists() {
+        let cfg = "[alias]\n\taddxilinx = \"!f() { find '*.v' '*.xdc' }; f\"\n\taddv = \"!f() { find '*.v' '*.sv' }; f\"\n\tst = status\n";
+        let modes = add_modes(cfg);
         let names: Vec<&str> = modes.iter().map(|m| m.name.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["addv", "addxilinx", "addgaoyun", "addjingwei", "addother", "adddoc"]
-        );
-        assert!(modes.iter().all(|m| !m.types.is_empty()));
+        assert_eq!(names, vec!["addv", "addxilinx"]);
+        assert_eq!(modes[1].types, vec!["v", "xdc"]);
+        // 没配置任何别名的 .gitconfig 不再用预置集补齐
+        assert!(add_modes("").is_empty());
     }
 
     #[test]

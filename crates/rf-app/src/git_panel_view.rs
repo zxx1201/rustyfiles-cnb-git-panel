@@ -68,12 +68,11 @@ enum ResidueView {
     Deleted,
 }
 
-/// 规则页可编辑的三份文件。
+/// 规则页可编辑的仓库内文件（别名在 `~/.gitconfig`，见别名类型集区）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RuleKind {
     Ignore,
     Hook,
-    Alias,
 }
 
 impl RuleKind {
@@ -81,7 +80,6 @@ impl RuleKind {
         match self {
             RuleKind::Ignore => "ignore",
             RuleKind::Hook => "hook",
-            RuleKind::Alias => "alias",
         }
     }
 
@@ -89,7 +87,6 @@ impl RuleKind {
         match self {
             RuleKind::Ignore => t!(".gitignore · allowlist"),
             RuleKind::Hook => t!("pre-commit · hook"),
-            RuleKind::Alias => t!("addv · alias type set"),
         }
     }
 
@@ -97,7 +94,6 @@ impl RuleKind {
         match self {
             RuleKind::Ignore => t!("Ignore everything (*), then allow types one by one — this decides what Git can see"),
             RuleKind::Hook => t!("Checks the staged file extensions before a commit and blocks anything not on the allowlist"),
-            RuleKind::Alias => t!("git add by allowlist types; the same type set backs addxilinx / addgaoyun / addjingwei and the others"),
         }
     }
 }
@@ -139,8 +135,10 @@ struct Snapshot {
     aliases: String,
     audit: Option<Audit>,
     rule_ignore: BTreeSet<String>,
+    rule_ignore_dirs: BTreeSet<String>,
     rule_hook: BTreeSet<String>,
-    rule_alias: BTreeSet<String>,
+    /// `~/.gitconfig` 里实际存在的别名类型集（`addv` 排最前）。
+    rule_alias_sets: Vec<(String, BTreeSet<String>)>,
 }
 
 enum Msg {
@@ -183,10 +181,11 @@ pub struct GitPanel {
     precommit: String,
     aliases: String,
     audit: Option<Audit>,
-    /// 规则页可编辑的三份类型集（添加/删除后立即写回对应文件）。
+    /// 规则页可编辑的类型集与忽略文件夹名（添加/删除后立即写回对应文件）。
     rule_ignore: BTreeSet<String>,
+    rule_ignore_dirs: BTreeSet<String>,
     rule_hook: BTreeSet<String>,
-    rule_alias: BTreeSet<String>,
+    rule_alias_sets: Vec<(String, BTreeSet<String>)>,
     rule_note: Option<String>,
 
     /// 历史残留页：两个列表 + 勾选 + 扫描状态。
@@ -205,9 +204,13 @@ pub struct GitPanel {
     backup_temp: Option<PathBuf>,
     /// 预检时实际参与统计的源（目录或临时解压目录 + 目标子目录名）。
     backup_sources: Vec<(PathBuf, String)>,
-    /// 执行备份前的复制任务（仓库、源、目标子目录），由 execute_plan 消费。
-    pending_copy: Option<(PathBuf, Vec<(PathBuf, String)>, String)>,
+    /// 执行备份前的复制任务（仓库、源、目标子目录、只复制这些仓库相对路径），由 execute_plan 消费。
+    pending_copy: Option<(PathBuf, Vec<(PathBuf, String)>, String, BTreeSet<String>)>,
     backup_target: String,
+    /// 备份页的临时白名单规则（不写入 `.gitignore`）；`custom == false` 时跟随仓库 `.gitignore`。
+    backup_filter_types: BTreeSet<String>,
+    backup_filter_dirs: BTreeSet<String>,
+    backup_filter_custom: bool,
     backup_precheck: Option<ops::BackupPrecheck>,
     backup_note: Option<String>,
     /// 预检阈值（大文件 / 强确认文件数 / 强确认总量），持久化到 %LOCALAPPDATA%。
@@ -260,8 +263,9 @@ impl GitPanel {
             aliases: String::new(),
             audit: None,
             rule_ignore: BTreeSet::new(),
+            rule_ignore_dirs: BTreeSet::new(),
             rule_hook: BTreeSet::new(),
-            rule_alias: BTreeSet::new(),
+            rule_alias_sets: Vec::new(),
             rule_note: None,
             residue_view: ResidueView::Deleted,
             residue_tracked: Vec::new(),
@@ -278,6 +282,9 @@ impl GitPanel {
             backup_sources: Vec::new(),
             pending_copy: None,
             backup_target: String::new(),
+            backup_filter_types: BTreeSet::new(),
+            backup_filter_dirs: BTreeSet::new(),
+            backup_filter_custom: false,
             backup_precheck: None,
             backup_note: None,
             backup_limits: load_limits(),
@@ -345,8 +352,14 @@ impl GitPanel {
         self.aliases = s.aliases;
         self.audit = s.audit;
         self.rule_ignore = s.rule_ignore;
+        self.rule_ignore_dirs = s.rule_ignore_dirs;
         self.rule_hook = s.rule_hook;
-        self.rule_alias = s.rule_alias;
+        self.rule_alias_sets = s.rule_alias_sets;
+        if !self.backup_filter_custom {
+            let wl = rules::parse_gitignore(&self.gitignore);
+            self.backup_filter_types = wl.types;
+            self.backup_filter_dirs = wl.ignored_dirs;
+        }
         self.load_error = None;
         self.rebuild_visible();
         self.refresh_conflicts();
@@ -421,8 +434,8 @@ impl GitPanel {
         std::thread::Builder::new()
             .name("rf-git-op".into())
             .spawn(move || {
-                if let Some((repo_copy, sources, target)) = copy {
-                    match ops::copy_sources(&repo_copy, &sources, &target) {
+                if let Some((repo_copy, sources, target, allowed)) = copy {
+                    match ops::copy_sources_filtered(&repo_copy, &sources, &target, Some(&allowed)) {
                         Ok(dirs) => {
                             let _ = tx_line.unbounded_send(Msg::Line(tf!(
                                 "Copied {} source folders to {}/ (copy done, running the git commands)",
@@ -683,20 +696,13 @@ fn read_snapshot(repo: &Path, include_ignored: bool) -> Result<Snapshot, String>
         pre_commit: ops::read_precommit(&git, repo),
         gitconfig: ops::read_gitconfig_alias(),
     };
-    let audit = Some(rules::audit(
-        &src,
-        &[
-            "addv",
-            "addxilinx",
-            "addgaoyun",
-            "addjingwei",
-            "addother",
-            "adddoc",
-        ],
-    ));
-    let rule_ignore = rules::parse_gitignore(&src.gitignore).types;
+    let rule_alias_sets = rules::list_alias_sets(&src.gitconfig);
+    let alias_names: Vec<&str> = rule_alias_sets.iter().map(|(n, _)| n.as_str()).collect();
+    let audit = Some(rules::audit(&src, &alias_names));
+    let wl = rules::parse_gitignore(&src.gitignore);
+    let rule_ignore = wl.types;
+    let rule_ignore_dirs = wl.ignored_dirs;
     let rule_hook = rules::parse_precommit(&src.pre_commit);
-    let rule_alias = rules::parse_alias_types(&src.gitconfig, "addv");
     Ok(Snapshot {
         branch,
         ahead,
@@ -709,8 +715,9 @@ fn read_snapshot(repo: &Path, include_ignored: bool) -> Result<Snapshot, String>
         aliases: src.gitconfig,
         audit,
         rule_ignore,
+        rule_ignore_dirs,
         rule_hook,
-        rule_alias,
+        rule_alias_sets,
     })
 }
 
@@ -1696,7 +1703,6 @@ impl GitPanel {
         match kind {
             RuleKind::Ignore => self.rule_ignore.clone(),
             RuleKind::Hook => self.rule_hook.clone(),
-            RuleKind::Alias => self.rule_alias.clone(),
         }
     }
 
@@ -1704,7 +1710,6 @@ impl GitPanel {
         match kind {
             RuleKind::Ignore => self.rule_ignore = set,
             RuleKind::Hook => self.rule_hook = set,
-            RuleKind::Alias => self.rule_alias = set,
         }
     }
 
@@ -1712,7 +1717,6 @@ impl GitPanel {
         match kind {
             RuleKind::Ignore => self.repo.join(".gitignore"),
             RuleKind::Hook => ops::precommit_path(&Git::new(), &self.repo),
-            RuleKind::Alias => ops::gitconfig_path(),
         }
     }
 
@@ -1732,11 +1736,32 @@ impl GitPanel {
             text = tpl;
         }
         let new_text = match kind {
-            RuleKind::Ignore => rules::write_gitignore_types(&text, set),
+            RuleKind::Ignore => rules::write_gitignore(&text, set, &self.rule_ignore_dirs),
             RuleKind::Hook => rules::write_precommit_types(&text, set),
-            RuleKind::Alias => rules::write_alias_types(&text, "addv", set),
         };
         Some((path, text, new_text))
+    }
+
+    fn alias_set(&self, alias: &str) -> BTreeSet<String> {
+        self.rule_alias_sets
+            .iter()
+            .find(|(n, _)| n == alias)
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default()
+    }
+
+    fn set_alias_set_local(&mut self, alias: &str, set: BTreeSet<String>) {
+        if let Some((_, s)) = self.rule_alias_sets.iter_mut().find(|(n, _)| n == alias) {
+            *s = set;
+        }
+    }
+
+    /// 把某个别名类型集写回 `~/.gitconfig`（`.rf-bak` 由 `apply_rule_write` 处理）。
+    fn write_alias_set(&mut self, alias: &str, types: &BTreeSet<String>, cx: &mut Context<Self>) {
+        let path = ops::gitconfig_path();
+        let old = std::fs::read_to_string(&path).unwrap_or_default();
+        let new = rules::write_alias_types(&old, alias, types);
+        self.apply_rule_write(path, &old, &new, cx);
     }
 
     /// 落盘：改前备份 `<文件>.rf-bak`，写入后把差异写进提示并重新审计。
@@ -1830,26 +1855,7 @@ impl GitPanel {
         let this = cx.entity().downgrade();
         let file = self.rule_file_path(kind).display().to_string();
         let go = Button::new(t!("Add and write"), Kind::Primary, move |value, _, cx| {
-            let raw = value.unwrap_or_default();
-            let types: Vec<String> = raw
-                .split(|c: char| c == ',' || c == ';' || c == '、' || c.is_whitespace())
-                .map(|s| {
-                    s.trim()
-                        .trim_start_matches("*.")
-                        .trim_start_matches('.')
-                        .to_lowercase()
-                })
-                .filter(|s| !s.is_empty())
-                .collect();
-            if types.is_empty() {
-                return Err(t!("Enter at least one extension (no dot, e.g. v,xdc)").into());
-            }
-            if let Some(bad) = types
-                .iter()
-                .find(|t| !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+'))
-            {
-                return Err(tf!("Invalid extension: {}", bad));
-            }
+            let types = parse_exts(&value.unwrap_or_default())?;
             let _ = this.update(cx, |v, cx| {
                 let mut set = v.rule_set(kind);
                 for t in types {
@@ -1871,6 +1877,294 @@ impl GitPanel {
             window,
             cx,
         );
+    }
+
+    fn add_ignored_dir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let go = Button::new(t!("Add and write"), Kind::Primary, move |value, _, cx| {
+            let name = normalize_dir_name(&value.unwrap_or_default())?;
+            let r = this.update(cx, |v, cx| -> Result<(), String> {
+                if v.rule_ignore_dirs.contains(&name) {
+                    return Err(tf!("This folder name is already in the list: {}", name));
+                }
+                v.rule_ignore_dirs.insert(name);
+                v.write_rule(RuleKind::Ignore, cx);
+                Ok(())
+            });
+            match r {
+                Ok(Err(e)) => Err(e.into()),
+                _ => Ok(()),
+            }
+        });
+        prompt::show(
+            t!("Add ignored folder"),
+            Some(t!("Enter the folder name to ignore (no dot or stars; every folder whose name contains .<name> is ignored recursively). Written back to .gitignore as **/*.<name>*/ immediately.").to_string()),
+            Some((String::new(), t!("e.g. cache, Xil, runs").into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
+    fn add_alias_type_dialog(&mut self, alias: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let alias = alias.to_string();
+        let path = ops::gitconfig_path();
+        let this = cx.entity().downgrade();
+        let alias2 = alias.clone();
+        let go = Button::new(t!("Add and write"), Kind::Primary, move |value, _, cx| {
+            let types = parse_exts(&value.unwrap_or_default())?;
+            let _ = this.update(cx, |v, cx| {
+                let mut set = v.alias_set(&alias2);
+                for ty in types {
+                    set.insert(ty);
+                }
+                v.set_alias_set_local(&alias2, set.clone());
+                v.write_alias_set(&alias2, &set, cx);
+            });
+            Ok(())
+        });
+        prompt::show(
+            tf!("Add type · {}", alias),
+            Some(tf!(
+                "File to write: {}\n\nEnter the extensions to allow (no dot; commas or spaces, several at once). They are written back to the alias \"{}\" in ~/.gitconfig as soon as you save, with a .rf-bak backup of the old text.",
+                path.display(),
+                alias
+            )),
+            Some((String::new(), t!("e.g. v,xdc,bit").into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
+    fn new_alias_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let path = ops::gitconfig_path();
+        let this = cx.entity().downgrade();
+        let go = Button::new(t!("Create and write"), Kind::Primary, move |value, _, cx| {
+            let raw = value.unwrap_or_default();
+            let (name, rest) = parse_alias_input(&raw)?;
+            let exts = parse_exts(rest)?;
+            let r = this.update(cx, |v, cx| -> Result<(), String> {
+                let path = ops::gitconfig_path();
+                let old = std::fs::read_to_string(&path).unwrap_or_default();
+                if rules::alias_exists(&old, &name) {
+                    return Err(tf!("Alias {} already exists; add types to it in the list below", name));
+                }
+                let set: BTreeSet<String> = exts.into_iter().collect();
+                let new = rules::write_alias_types(&old, &name, &set);
+                v.rule_alias_sets.push((name.clone(), set));
+                v.apply_rule_write(path, &old, &new, cx);
+                Ok(())
+            });
+            match r {
+                Ok(Err(e)) => Err(e.into()),
+                _ => Ok(()),
+            }
+        });
+        prompt::show(
+            t!("New alias type set"),
+            Some(tf!(
+                "File to write: {}\n\nOne line: <alias name> <extensions>, e.g. addmyplat v,sv,xdc (or addmyplat=v,sv,xdc). It is written to the [alias] section of ~/.gitconfig as a single-line find/add alias; the old file is kept as .rf-bak.",
+                path.display()
+            )),
+            Some((String::new(), t!("e.g. addmyplat v,sv,xdc").into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
+    fn ignore_dirs_block(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut chips = h_flex().gap_1().flex_wrap();
+        for (ix, d) in self.rule_ignore_dirs.iter().enumerate() {
+            let d2 = d.clone();
+            chips = chips.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().text_xs().text_color(p.text).child(format!("**/*.{d}*/")))
+                    .child(
+                        div()
+                            .id(("gp-rule-dir", ix))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.rule_ignore_dirs.remove(&d2);
+                                v.write_rule(RuleKind::Ignore, cx);
+                            })),
+                    ),
+            );
+        }
+        let chips = if self.rule_ignore_dirs.is_empty() {
+            chips.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(t!("No ignored folders yet")),
+            )
+        } else {
+            chips
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .whitespace_normal()
+                            .child(t!("Folders ignored recursively (any folder whose name contains .<name>)")),
+                    )
+                    .child(
+                        div()
+                            .id("gp-rule-dir-add")
+                            .ml_auto()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .child(t!("+ Add ignored folder"))
+                            .on_click(cx.listener(|v, _, window, cx| {
+                                v.add_ignored_dir_dialog(window, cx);
+                            })),
+                    ),
+            )
+            .child(chips)
+            .into_any_element()
+    }
+
+    fn alias_block(
+        &self,
+        p: &Palette,
+        alias: &str,
+        types: &BTreeSet<String>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let alias_id = alias.to_string();
+        let mut chips = h_flex().gap_1().flex_wrap();
+        for (ix, t) in types.iter().enumerate() {
+            let t2 = t.clone();
+            let alias2 = alias_id.clone();
+            chips = chips.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().text_xs().text_color(p.text).child(t.clone()))
+                    .child(
+                        div()
+                            .id((SharedString::from(format!("gp-alias-x-{alias_id}")), ix))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let mut set = v.alias_set(&alias2);
+                                if set.len() <= 1 {
+                                    v.rule_note = Some(t!("A type set must keep at least one type; add another type first").into());
+                                    cx.notify();
+                                    return;
+                                }
+                                set.remove(&t2);
+                                v.set_alias_set_local(&alias2, set.clone());
+                                v.write_alias_set(&alias2, &set, cx);
+                            })),
+                    ),
+            );
+        }
+        if types.is_empty() {
+            chips = chips.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(t!("(no types yet; click \"Add type\" on the right)")),
+            );
+        }
+        let alias_for_add = alias_id.clone();
+        v_flex()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(div().text_sm().text_color(p.text).child(alias_id.clone()))
+                    .child(
+                        div()
+                            .id((SharedString::from(format!("gp-alias-add-{alias_id}")), 0usize))
+                            .ml_auto()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .child(t!("+ Add type"))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.add_alias_type_dialog(&alias_for_add, window, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id((SharedString::from(format!("gp-alias-open-{alias_id}")), 1usize))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child(t!("Open in Notepad"))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                let path = ops::gitconfig_path();
+                                if !path.exists() {
+                                    if let Some(parent) = path.parent() {
+                                        let _ = rf_win::shell::open(parent);
+                                    }
+                                    v.rule_note = Some(tf!(
+                                        "{} does not exist; opened its folder",
+                                        path.display()
+                                    ));
+                                } else if rf_win::shell::run_program(
+                                    Path::new("notepad.exe"),
+                                    &format!("\"{}\"", path.display()),
+                                    None,
+                                )
+                                .is_err()
+                                {
+                                    let _ = rf_win::shell::open(&path);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(tf!("{} types · {}", types.len(), ops::gitconfig_path().display())),
+            )
+            .child(chips)
+            .into_any_element()
     }
 
     fn rule_block(
@@ -1987,6 +2281,7 @@ impl GitPanel {
                     .child(tf!("{} types · {}", types.len(), path_text)),
             )
             .child(chips)
+            .when(kind == RuleKind::Ignore, |d| d.child(self.ignore_dirs_block(p, cx)))
             .into_any_element()
     }
 
@@ -2002,8 +2297,20 @@ impl GitPanel {
         let blocks = vec![
             self.rule_block(p, RuleKind::Ignore, &self.rule_ignore, cx),
             self.rule_block(p, RuleKind::Hook, &self.rule_hook, cx),
-            self.rule_block(p, RuleKind::Alias, &self.rule_alias, cx),
         ];
+        let mut alias_blocks: Vec<AnyElement> = Vec::new();
+        for (alias, types) in &self.rule_alias_sets {
+            alias_blocks.push(self.alias_block(p, alias, types, cx));
+        }
+        if alias_blocks.is_empty() {
+            alias_blocks.push(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(t!("No alias type sets in ~/.gitconfig yet: click \"New type set…\" to create one."))
+                    .into_any_element(),
+            );
+        }
 
         let mut view = v_flex()
             .gap_2()
@@ -2030,6 +2337,11 @@ impl GitPanel {
             h_flex()
                 .gap_2()
                 .items_center()
+                .flex_wrap()
+                .child(div().text_sm().text_color(p.text).child(t!("Alias type sets in ~/.gitconfig")))
+                .child(btn(p, t!("+ New type set…"), "gp-rule-new-alias", cx, |v, window, cx| {
+                    v.new_alias_dialog(window, cx);
+                }))
                 .child(btn(p, t!("Generate all 5 platform alias sets…"), "gp-rule-aliases", cx, |v, window, cx| {
                     v.generate_all_aliases(window, cx);
                 }))
@@ -2041,6 +2353,13 @@ impl GitPanel {
                 ),
         )
         .child(
+            div()
+                .text_xs()
+                .text_color(p.text_secondary)
+                .whitespace_normal()
+                .child(t!("Each type set is one git alias in ~/.gitconfig (addv, addxilinx, addgaoyun, …). The commit dialog lists exactly these alias names; add or remove types here and the alias line is rewritten (a .rf-bak backup is kept).")),
+        )
+        .child(
             v_flex()
                 .id("gp-rules")
                 .flex_1()
@@ -2048,7 +2367,8 @@ impl GitPanel {
                 .gap_2()
                 .overflow_y_scroll()
                 .scrollbar_width(px(10.))
-                .children(blocks),
+                .children(blocks)
+                .children(alias_blocks),
         )
     }
 
@@ -2074,6 +2394,7 @@ impl GitPanel {
         let temp_bytes: u64 = self.backup_extracted.iter().map(|a| a.bytes).sum();
         let extracted = self.backup_extracted.clone();
         let temp = self.backup_temp.clone();
+        let custom_filter = self.backup_filter_custom;
         let card = self.backup_precheck.as_ref().map(|pc| {
             let mut lines = Vec::new();
             lines.push(tf!(
@@ -2086,6 +2407,15 @@ impl GitPanel {
                 "2. Allowlist filter: {} to upload, {} ignored",
                 pc.upload, pc.ignored
             ));
+            lines.push(tf!(
+                "   Only these {} files ({} bytes) are copied into the repository under {}/",
+                pc.upload,
+                rf_gitops::human_bytes(pc.upload_bytes),
+                pc.target
+            ));
+            if custom_filter {
+                lines.push(t!("Filter mode: temporary rules (the repository .gitignore is not changed)").to_string());
+            }
             for (why, n) in &pc.ignored_top {
                 lines.push(tf!("   · {} → {} files", why, n));
             }
@@ -2205,6 +2535,167 @@ impl GitPanel {
                     )),
             );
 
+        let filter_status = if custom_filter {
+            t!("Temporary rules — only for this backup; .gitignore is not changed")
+        } else {
+            t!("Following the repository .gitignore")
+        };
+        let mut type_chips = h_flex().gap_1().flex_wrap();
+        for (ix, ty) in self.backup_filter_types.iter().enumerate() {
+            let ty2 = ty.clone();
+            type_chips = type_chips.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().text_xs().text_color(p.text).child(ty.clone()))
+                    .child(
+                        div()
+                            .id(("gp-bk-type-x", ix))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.backup_filter_types.remove(&ty2);
+                                v.backup_filter_custom = true;
+                                v.backup_precheck = None;
+                                v.backup_note =
+                                    Some(t!("Filter changed: precheck again before running the backup").into());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if self.backup_filter_types.is_empty() {
+            type_chips = type_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(t!("No types yet — nothing can be uploaded")),
+            );
+        }
+        let mut dir_chips = h_flex().gap_1().flex_wrap();
+        for (ix, d) in self.backup_filter_dirs.iter().enumerate() {
+            let d2 = d.clone();
+            dir_chips = dir_chips.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().text_xs().text_color(p.text).child(format!("**/*.{d}*/")))
+                    .child(
+                        div()
+                            .id(("gp-bk-dir-x", ix))
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .cursor_pointer()
+                            .child("×")
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                v.backup_filter_dirs.remove(&d2);
+                                v.backup_filter_custom = true;
+                                v.backup_precheck = None;
+                                v.backup_note =
+                                    Some(t!("Filter changed: precheck again before running the backup").into());
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if self.backup_filter_dirs.is_empty() {
+            dir_chips = dir_chips.child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .child(t!("No ignored folders")),
+            );
+        }
+        let filter_block = v_flex()
+            .gap_1()
+            .p_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(div().text_sm().text_color(p.text).child(t!("Allowlist filter (this backup only)")))
+                    .child(div().text_xs().text_color(p.text_secondary).child(filter_status))
+                    .child(
+                        div()
+                            .id("gp-bk-filter-reset")
+                            .ml_auto()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(p.border)
+                            .text_xs()
+                            .text_color(p.accent)
+                            .cursor_pointer()
+                            .child(t!("Reset to repository .gitignore"))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                let wl = rules::parse_gitignore(&v.gitignore);
+                                v.backup_filter_types = wl.types;
+                                v.backup_filter_dirs = wl.ignored_dirs;
+                                v.backup_filter_custom = false;
+                                v.backup_precheck = None;
+                                v.backup_note =
+                                    Some(t!("Filter reset to the repository .gitignore").into());
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(p.text_secondary)
+                    .whitespace_normal()
+                    .child(t!("Temporary rules only affect the precheck counts and which files are copied; the actual add/commit is still subject to the repository .gitignore and pre-commit hook.")),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(tf!("Allowed types ({}):", self.backup_filter_types.len())),
+                    )
+                    .child(type_chips)
+                    .child(btn(p, t!("+ Type"), "gp-bk-type-add", cx, |v, window, cx| {
+                        v.add_backup_filter_type_dialog(window, cx);
+                    })),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(t!("Folders ignored in this backup (any folder name containing .<name>):")),
+                    )
+                    .child(dir_chips)
+                    .child(btn(p, t!("+ Ignored folder"), "gp-bk-dir-add", cx, |v, window, cx| {
+                        v.add_backup_filter_dir_dialog(window, cx);
+                    })),
+            );
+
         let mut view = v_flex()
             .gap_2()
             .size_full()
@@ -2225,18 +2716,28 @@ impl GitPanel {
                     )),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(p.text_secondary)
-                    .child(tf!(
-                        "Target folder: {} · commit message \"backup: <project> <date>\" · tag \"bak-YYYYMMDD-HHmm-<project>\"",
-                        if self.backup_target.is_empty() {
-                            t!("(not set)").to_string()
-                        } else {
-                            self.backup_target.clone()
-                        }
-                    )),
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .child(tf!(
+                                "Target folder: {} · commit message \"backup: <project> <date>\" · tag \"bak-YYYYMMDD-HHmm-<project>\"",
+                                if self.backup_target.is_empty() {
+                                    t!("(not set)").to_string()
+                                } else {
+                                    self.backup_target.clone()
+                                }
+                            )),
+                    )
+                    .child(btn(p, t!("Change target folder…"), "gp-bk-target", cx, |v, window, cx| {
+                        v.change_backup_target_dialog(window, cx);
+                    })),
             )
+            .child(filter_block)
             .child(tools)
             .child(tools2)
             .child(tools3);
@@ -2744,13 +3245,24 @@ impl GitPanel {
         // 两行选项，避免一行塞八个分段按钮被对话框裁掉。
         let row1 = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let row2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
-        let addv = modes.first().cloned();
-        let platforms: Vec<ops::AddMode> = modes.iter().skip(1).cloned().collect();
+        let addv = modes.iter().find(|m| m.name == "addv").cloned();
+        let platforms: Vec<ops::AddMode> = modes.iter().filter(|m| m.name != "addv").cloned().collect();
         let mut platform_options: Vec<SharedString> = vec![t!("Do not switch").into()];
         for m in &platforms {
-            platform_options.push(mode_short(&m.name).into());
+            platform_options.push(m.name.clone().into());
         }
-        let preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- <this folder>/\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- the changed files of these types\n· Platform type set: git add -- the changed files of that set's types\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
+        let mut stage_options: Vec<SharedString> = vec![
+            t!("Every change in this folder").into(),
+            t!("The ticked files").into(),
+        ];
+        if addv.is_some() {
+            stage_options.push("addv".into());
+        }
+        let mut preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- <this folder>/\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- the changed files of these types\n· Platform type set: git add -- the changed files of that set's types\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
+        if platforms.is_empty() {
+            preview.push_str("\n\n");
+            preview.push_str(t!("No other alias type sets are defined in ~/.gitconfig; you can create them on the Rules page."));
+        }
         let (s1, s2) = (row1.clone(), row2.clone());
         let platforms2 = platforms.clone();
         let addv2 = addv.clone();
@@ -2823,6 +3335,18 @@ impl GitPanel {
             }
         });
 
+        let mut choices = vec![prompt::Choice {
+            label: t!("What to stage").into(),
+            options: stage_options,
+            selected: row1,
+        }];
+        if !platforms.is_empty() {
+            choices.push(prompt::Choice {
+                label: t!("Platform type set").into(),
+                options: platform_options,
+                selected: row2,
+            });
+        }
         prompt::show_input_with_checks(
             tf!("Commit changes · {} files", files.len()),
             Some({
@@ -2838,22 +3362,7 @@ impl GitPanel {
                 String::new(),
                 t!("Commit message (e.g. scope: action + result)").into(),
             )),
-            vec![
-                prompt::Choice {
-                    label: t!("What to stage").into(),
-                    options: vec![
-                        t!("Every change in this folder").into(),
-                        t!("The ticked files").into(),
-                        t!("addv (all type sets)").into(),
-                    ],
-                    selected: row1,
-                },
-                prompt::Choice {
-                    label: t!("Platform type set").into(),
-                    options: platform_options,
-                    selected: row2,
-                },
-            ],
+            choices,
             checks,
             vec![run, no_verify, Button::cancel()],
             None,
@@ -3087,6 +3596,87 @@ impl GitPanel {
         .detach();
     }
 
+    /// 更改备份复制到仓库里的哪个目录（相对仓库根的路径）。
+    fn change_backup_target_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.backup_target.clone();
+        let repo_display = self.repo.display().to_string();
+        let this = cx.entity().downgrade();
+        let go = Button::new(t!("Save target folder"), Kind::Primary, move |value, _, cx| {
+            let cleaned = normalize_target(&value.unwrap_or_default())?;
+            let _ = this.update(cx, |v, cx| {
+                v.backup_target = cleaned.clone();
+                v.backup_precheck = None;
+                v.backup_note = Some(tf!(
+                    "Backup target folder set to {}/ (inside the repository)",
+                    cleaned
+                ));
+                cx.notify();
+            });
+            Ok(())
+        });
+        prompt::show(
+            t!("Backup target folder (inside the repository)"),
+            Some(tf!(
+                "Backup files are copied under this folder inside the repository: {}\n\nEnter a repository-relative path, e.g. backup or backup/K7A35T (no drive letter, no .., not .git).",
+                repo_display
+            )),
+            Some((current, "backup".into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
+    /// 备份页临时白名单：添加允许的文件类型（不写入 `.gitignore`）。
+    fn add_backup_filter_type_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let go = Button::new(t!("Add to temporary filter"), Kind::Primary, move |value, _, cx| {
+            let types = parse_exts(&value.unwrap_or_default())?;
+            let _ = this.update(cx, |v, cx| {
+                for ty in types {
+                    v.backup_filter_types.insert(ty);
+                }
+                v.backup_filter_custom = true;
+                v.backup_precheck = None;
+                v.backup_note = Some(t!("Filter changed: precheck again before running the backup").into());
+                cx.notify();
+            });
+            Ok(())
+        });
+        prompt::show(
+            t!("Add backup filter type"),
+            Some(t!("Temporary rule: only this backup's precheck and copy are affected; .gitignore is not written.").to_string()),
+            Some((String::new(), t!("e.g. v,xdc,bit").into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
+    /// 备份页临时白名单：添加递归忽略的文件夹名（不写入 `.gitignore`）。
+    fn add_backup_filter_dir_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let go = Button::new(t!("Add to temporary filter"), Kind::Primary, move |value, _, cx| {
+            let name = normalize_dir_name(&value.unwrap_or_default())?;
+            let _ = this.update(cx, |v, cx| {
+                v.backup_filter_dirs.insert(name);
+                v.backup_filter_custom = true;
+                v.backup_precheck = None;
+                v.backup_note = Some(t!("Filter changed: precheck again before running the backup").into());
+                cx.notify();
+            });
+            Ok(())
+        });
+        prompt::show(
+            t!("Add backup filter ignored folder"),
+            Some(t!("Enter the folder name to ignore (no dot or stars). Temporary rule: only this backup is affected; .gitignore is not written.").to_string()),
+            Some((String::new(), t!("e.g. cache, Xil, runs").into())),
+            vec![go, Button::cancel()],
+            window,
+            cx,
+        );
+    }
+
     fn run_backup_precheck(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.backup_dirs.is_empty() && self.backup_archives.is_empty() {
             self.backup_note = Some(t!("Choose source folders or archives first").into());
@@ -3107,12 +3697,19 @@ impl GitPanel {
         } else {
             self.backup_target.clone()
         };
+        if self.backup_target.is_empty() {
+            self.backup_target = target.clone();
+        }
+        let filter = self.backup_filter_custom.then(|| ops::BackupFilter {
+            types: self.backup_filter_types.clone(),
+            ignored_dirs: self.backup_filter_dirs.clone(),
+        });
         let branch = if self.branch.is_empty() {
             "main".into()
         } else {
             self.branch.clone()
         };
-        let tag = format!("bak-{}-{}", stamp_now(), target);
+        let tag = format!("bak-{}-{}", stamp_now(), tag_part(&target));
         self.backup_note = Some(if archives.is_empty() {
             t!("Prechecking…").to_string()
         } else {
@@ -3167,27 +3764,33 @@ impl GitPanel {
                         )));
                         return;
                     }
-                    let (files, bytes) = dir_stats(&dest);
+                    // 压缩包常把整个工程再包一层同名目录：下钻到真正的工程根，避免仓库里套娃。
+                    let content = content_root(&dest);
+                    let (files, bytes) = dir_stats(&content);
                     let original = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
                     infos.push(ArchiveInfo {
-                        name,
+                        name: name.clone(),
                         original,
                         files,
                         bytes,
                         elapsed_ms: started.elapsed().as_millis(),
                     });
-                    sources.push((
-                        dest,
-                        a.file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "archive".into()),
-                    ));
+                    sources.push((content, name));
                 }
                 temp_root = Some(root);
             }
-            let r = ops::precheck_backup_with(&git, &repo, &sources, &target, &branch, &tag, &limits)
-                .map(|pc| (pc, infos, temp_root, sources.clone()))
-                .map_err(|e| format!("{e:#}"));
+            let r = ops::precheck_backup_with(
+                &git,
+                &repo,
+                &sources,
+                &target,
+                &branch,
+                &tag,
+                &limits,
+                filter.as_ref(),
+            )
+            .map(|pc| (pc, infos, temp_root, sources.clone()))
+            .map_err(|e| format!("{e:#}"));
             let _ = tx.unbounded_send(r);
         });
         self._task = Some(cx.spawn(async move |this, cx| {
@@ -3196,14 +3799,17 @@ impl GitPanel {
                     match r {
                         Ok((pc, infos, temp, sources)) => {
                             append_backup_log(&format!(
-                                "{{\"ts\":\"{}\",\"event\":\"precheck\",\"repo\":\"{}\",\"target\":\"{}\",\"tag\":\"{}\",\"files\":{},\"bytes\":{},\"ignored\":{},\"archives\":{}}}",
+                                "{{\"ts\":\"{}\",\"event\":\"precheck\",\"repo\":\"{}\",\"target\":\"{}\",\"tag\":\"{}\",\"files\":{},\"bytes\":{},\"upload\":{},\"upload_bytes\":{},\"ignored\":{},\"custom_filter\":{},\"archives\":{}}}",
                                 stamp_now(),
                                 json_escape(&v.repo.display().to_string()),
                                 json_escape(&pc.target),
                                 json_escape(&pc.tag),
                                 pc.files,
                                 pc.bytes,
+                                pc.upload,
+                                pc.upload_bytes,
                                 pc.ignored,
+                                v.backup_filter_custom,
                                 infos.len()
                             ));
                             v.backup_note = Some(tf!(
@@ -3234,13 +3840,19 @@ impl GitPanel {
             cx.notify();
             return;
         };
+        if pc.upload == 0 {
+            self.backup_note = Some(t!("The precheck found no files to upload under the current filter; adjust the filter or sources and precheck again").into());
+            cx.notify();
+            return;
+        }
         let target = pc.target.clone();
         let tag = pc.tag.clone();
         let branch = pc.branch.clone();
         let message = format!("备份: {target} {}", stamp_now());
         let plan = ops::plan_backup(&target, &message, &tag, &branch);
-        // 全链路：先把源（含临时解压目录）复制进仓库，再执行 add → commit → tag → push
-        self.pending_copy = Some((self.repo.clone(), self.backup_sources.clone(), target.clone()));
+        // 全链路：先把需要上传的源文件复制进仓库，再执行 add → commit → tag → push
+        let allowed: BTreeSet<String> = pc.upload_paths.iter().cloned().collect();
+        self.pending_copy = Some((self.repo.clone(), self.backup_sources.clone(), target.clone(), allowed));
         if pc.strong.is_empty() {
             self.run(plan, window, cx);
             return;
@@ -3261,8 +3873,8 @@ impl GitPanel {
             Some(tf!(
                 "Triggered by: {}\n\nThis uploads {} files ({} at once) and cannot be undone once it is in the history.\nType UPLOAD above to confirm.",
                 warn,
-                pc.files,
-                rf_gitops::human_bytes(pc.bytes)
+                pc.upload,
+                rf_gitops::human_bytes(pc.upload_bytes)
             )),
             Some((String::new(), "UPLOAD".into())),
             vec![go, Button::cancel()],
@@ -3334,18 +3946,6 @@ impl GitPanel {
             window,
             cx,
         );
-    }
-}
-
-/// 平台别名在对话框里的短名（完整说明在类型集预览里）。
-fn mode_short(alias: &str) -> &'static str {
-    match alias {
-        "addxilinx" => "Xilinx",
-        "addgaoyun" => t!("Gowin"),
-        "addjingwei" => t!("Jingwei"),
-        "addother" => t!("Other"),
-        "adddoc" => t!("Docs"),
-        _ => t!("Other"),
     }
 }
 
@@ -3491,6 +4091,142 @@ fn json_escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// 解析扩展名列表（逗号、分号、顿号或空白分隔；去掉 `*.` / `.` 前缀并转小写）。
+fn parse_exts(raw: &str) -> Result<Vec<String>, String> {
+    let types: Vec<String> = raw
+        .split(|c: char| c == ',' || c == ';' || c == '、' || c.is_whitespace())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("*.")
+                .trim_start_matches('.')
+                .to_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if types.is_empty() {
+        return Err(t!("Enter at least one extension (no dot, e.g. v,xdc)").into());
+    }
+    if let Some(bad) = types
+        .iter()
+        .find(|t| !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+'))
+    {
+        return Err(tf!("Invalid extension: {}", bad));
+    }
+    Ok(types)
+}
+
+/// 解析「新建类型集」的一行输入：`addmyplat v,sv,xdc` 或 `addmyplat=v,sv,xdc`。
+fn parse_alias_input(raw: &str) -> Result<(String, &str), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(t!("Format: <alias name> <extensions>, e.g. addmyplat v,sv,xdc").into());
+    }
+    let (name, rest) = match s.split_once('=') {
+        Some((n, r)) => (n.trim(), r),
+        None => {
+            let end = s.find(char::is_whitespace).unwrap_or(s.len());
+            (s[..end].trim(), &s[end..])
+        }
+    };
+    if !rules::is_valid_alias_name(name) {
+        return Err(t!("Invalid alias name (letters, digits, - and _ only, cannot start with -)").into());
+    }
+    if rest.trim().is_empty() {
+        return Err(t!("Format: <alias name> <extensions>, e.g. addmyplat v,sv,xdc").into());
+    }
+    Ok((name.to_string(), rest))
+}
+
+/// 规范化忽略文件夹名：去掉用户可能顺手输入的 `.`、`*`、`/`。
+fn normalize_dir_name(raw: &str) -> Result<String, String> {
+    let s = raw.trim().trim_matches(|c: char| c == '.' || c == '*' || c == '/');
+    if s.is_empty() {
+        return Err(t!("Enter a folder name first (e.g. cache, Xil, runs)").into());
+    }
+    if s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(c, '/' | '\\' | '*' | '?' | '[' | ']' | '"' | '<' | '>' | '|' | ':')
+    }) {
+        return Err(tf!("Invalid folder name: {}", raw.trim()));
+    }
+    Ok(s.to_string())
+}
+
+/// 规范化备份目标目录（仓库内相对路径），拒绝盘符、绝对路径与 `..`。
+fn normalize_target(raw: &str) -> Result<String, String> {
+    let s = raw.trim().replace('\\', "/");
+    if s.starts_with('/') || s.contains(':') {
+        return Err(tf!("Invalid target folder: {}", raw.trim()));
+    }
+    let cleaned = s.trim_matches('/').to_string();
+    if cleaned.is_empty() {
+        return Err(t!("The target folder cannot be empty").into());
+    }
+    let bad = cleaned.split('/').any(|part| {
+        part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.eq_ignore_ascii_case(".git")
+            || part.chars().any(|c| matches!(c, '*' | '?' | '"' | '<' | '>' | '|'))
+    });
+    if bad {
+        return Err(tf!("Invalid target folder: {}", raw.trim()));
+    }
+    Ok(cleaned)
+}
+
+/// 生成 tag 用的安全片段：路径分隔符、空格等换成 `-`。
+fn tag_part(target: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in target.chars() {
+        if c.is_alphanumeric() || c == '_' || c == '-' {
+            out.push(c);
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "backup".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 解压目录若只含单一顶层目录、且目录名与压缩包同名（压缩包把工程再包了一层），就下钻到真正的工程根。
+///
+/// 只剥掉与压缩包同名的重复外壳（可以连续剥多层同名外壳），不会误删工程里本来就只有
+/// 一个子目录（例如只有 `rtl/`）的正常结构。
+fn content_root(extracted: &Path) -> PathBuf {
+    let stem = extracted
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string());
+    let mut cur = extracted.to_path_buf();
+    for _ in 0..16 {
+        let Ok(entries) = std::fs::read_dir(&cur) else { break };
+        let children: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|e| e.file_name() != "__MACOSX")
+            .map(|e| e.path())
+            .collect();
+        if children.len() == 1 && children[0].is_dir() {
+            let child = children[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if stem.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&child)) {
+                cur = children[0].clone();
+                continue;
+            }
+        }
+        break;
+    }
+    cur
+}
+
 /// 目录里的文件数与总字节（预检卡片第 3 项用）。
 fn dir_stats(root: &Path) -> (u64, u64) {
     let mut files = 0u64;
@@ -3613,5 +4349,64 @@ pub fn open(repo: PathBuf, base: PathBuf, cx: &mut App) {
     }) {
         Ok(_) => {}
         Err(e) => log::warn!("git panel window: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        content_root, normalize_dir_name, normalize_target, parse_alias_input, parse_exts, tag_part,
+    };
+
+    #[test]
+    fn parses_exts_and_alias_input() {
+        assert_eq!(parse_exts(" *.V, .sv; xdc ").unwrap(), vec!["v", "sv", "xdc"]);
+        assert!(parse_exts(" , ").is_err());
+        assert!(parse_exts("v bad*").is_err());
+        let (name, rest) = parse_alias_input("addmyplat v,sv").unwrap();
+        assert_eq!(name, "addmyplat");
+        assert_eq!(rest.trim(), "v,sv");
+        let (name, rest) = parse_alias_input("addmyplat=v, sv").unwrap();
+        assert_eq!(name, "addmyplat");
+        assert_eq!(rest, "v, sv");
+        assert!(parse_alias_input("-bad v").is_err());
+        assert!(parse_alias_input("addmyplat").is_err());
+    }
+
+    #[test]
+    fn validates_backup_target_and_ignored_dir_names() {
+        assert_eq!(normalize_target(" backup\\K7A ").unwrap(), "backup/K7A");
+        assert!(normalize_target("").is_err());
+        assert!(normalize_target("C:/abs").is_err());
+        assert!(normalize_target("/abs").is_err());
+        assert!(normalize_target("backup/../x").is_err());
+        assert!(normalize_target(".git").is_err());
+        assert_eq!(normalize_dir_name(" **/*.cache*/ ").unwrap(), "cache");
+        assert_eq!(normalize_dir_name(".Xil").unwrap(), "Xil");
+        assert!(normalize_dir_name("..").is_err());
+        assert!(normalize_dir_name("a/b").is_err());
+        assert_eq!(tag_part("backup/K7 A"), "backup-K7-A");
+    }
+
+    #[test]
+    fn content_root_unwraps_only_same_name_top_folders() {
+        let base = std::env::temp_dir().join(format!("rf-content-root-{}", std::process::id()));
+        let root = base.join("proj");
+        let inner = root.join("proj");
+        std::fs::create_dir_all(inner.join("rtl")).unwrap();
+        std::fs::write(inner.join("rtl").join("a.v"), b"x").unwrap();
+        // 同名外壳剥掉一层，里面只有 rtl 也不再继续剥
+        assert_eq!(content_root(&root), inner);
+        // 只有一层同名外壳时也剥掉
+        let flat = base.join("flat");
+        std::fs::create_dir_all(flat.join("flat")).unwrap();
+        std::fs::write(flat.join("flat").join("a.v"), b"x").unwrap();
+        assert_eq!(content_root(&flat), flat.join("flat"));
+        // 不同名的单一子目录保留
+        let other = base.join("other");
+        std::fs::create_dir_all(other.join("rtl")).unwrap();
+        std::fs::write(other.join("rtl").join("a.v"), b"x").unwrap();
+        assert_eq!(content_root(&other), other);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
