@@ -505,12 +505,6 @@ impl FolderView {
             let sel = items.to_vec();
             v.push(Item::action(t!("Seçimle klasör oluştur"), icon(L::FolderInput), act(me, move |v, _, cx| v.folder_with_selection(sel.clone(), cx))));
         }
-        if full && single_dir && crate::archive_view::split(&target_dir).is_none() && !rf_win::ftp::is_remote(&target_dir) {
-            let d = target_dir.clone();
-            v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
-                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
-            })));
-        }
         match pin_kind(items, single_dir).filter(|_| mp.pin) {
             Some(false) => {
                 let d = target_dir.clone();
@@ -876,12 +870,6 @@ impl FolderView {
         v.push(Item::action(t!("Yolu kopyala"), icon(L::ClipboardCopy), act(me, |v, _, cx| v.copy_path(cx))));
         let folder = dir.to_path_buf();
         v.push(Item::action(t!("Adı kopyala"), icon(L::ClipboardCopy), move |_, cx| crate::ops::copy_folder_name(&folder, cx)));
-        if !self.is_search() && !crate::archive_view::is_browsable_path(dir) && !rf_win::ftp::is_remote(dir) {
-            let d = dir.to_path_buf();
-            v.push(Item::action(t!("Disk kullanımını göster"), icon(L::ChartPie), act(me, move |_, _, cx| {
-                cx.emit(FolderEvent::OpenInNewTab(Location::DiskUsage(d.clone())))
-            })));
-        }
         let show_hidden = self.filter.show_hidden;
         if mp.show_hidden {
             v.push(Item::action(t!("Gizli öğeleri göster"), icon(L::Eye), act(me, |v, _, cx| v.toggle_hidden(cx))).checked(show_hidden).hint(crate::keymap_editor::menu_keys("Ctrl+H", cx)));

@@ -3178,6 +3178,10 @@ pub const EN: &[(&str, &str)] = &[
     ("Kopyası olan 1 dosya · {size} boşaltılabilir", "1 file with copies · {size} could be freed"),
     ("1 dosya okunamadı (kullanımda, erişim yok, yalnızca çevrimiçi ya da değişti)", "1 file could not be read (in use, no access, online only, or changed)"),
     ("1 dosya aramadan sonra değişti, ona dokunulmadı.", "1 file changed since the search and was left alone."),
+    // Disk usage's Hard links tab (CNB fork): duplicate files merged into hard links, with write-split protection
+    ("Sabit bağlantılar", "Hard links"),
+    ("Sabit bağlantılar için en küçük dosya", "Smallest file for hard links"),
+    ("Disk kullanımının Sabit bağlantılar sekmesi bundan küçük dosyaları birleştirmez", "Disk usage's Hard links tab does not merge files smaller than this"),
     // the audio converter (Dönüştür on audio files, Shift+click)
     ("Kaynağın aynısı", "Same as the source"),
     ("Bit hızı", "Bitrate"),

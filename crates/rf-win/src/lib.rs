@@ -60,6 +60,7 @@ pub mod wt_profiles;
 pub use rf_glass as glass;
 pub mod hotkey;
 pub mod hash;
+pub mod hardlinks;
 pub mod indexer;
 pub mod inputlang;
 pub mod known;

@@ -44,11 +44,13 @@ pub enum DiskEvent {
 
 impl EventEmitter<DiskEvent> for DiskUsageView {}
 
-/// The page's two tabs: where the space goes, and the files that are there twice (issue 1378).
+/// The page's tabs: where the space goes, the files that are there twice (issue 1378), and merging duplicates into
+/// hard links with a write-split guard (the CNB fork's Hard links tab).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Usage,
     Duplicates,
+    Hardlinks,
 }
 
 /// One drawn rectangle of the treemap.
@@ -70,6 +72,8 @@ pub struct DiskUsageView {
     tab: Tab,
     dupes: Option<Entity<crate::disk_dupes::DupesView>>,
     _dupes_sub: Option<Subscription>,
+    hardlinks: Option<Entity<crate::disk_hardlinks::HardlinksView>>,
+    _hardlinks_sub: Option<Subscription>,
     cur: u32,
     metric: Metric,
     /// Children of `cur`, biggest first.
@@ -98,6 +102,8 @@ impl DiskUsageView {
             tab: Tab::Usage,
             dupes: None,
             _dupes_sub: None,
+            hardlinks: None,
+            _hardlinks_sub: None,
             cur: 0,
             metric: Metric::Logical,
             kids: Vec::new(),
@@ -184,6 +190,15 @@ impl DiskUsageView {
                 DiskEvent::OpenInNewTab(p) => cx.emit(DiskEvent::OpenInNewTab(p.clone())),
             }));
             self.dupes = Some(view);
+        }
+        if tab == Tab::Hardlinks && self.hardlinks.is_none() {
+            let me = cx.entity().downgrade();
+            let view = cx.new(|cx| crate::disk_hardlinks::HardlinksView::new(me, cx));
+            self._hardlinks_sub = Some(cx.subscribe(&view, |_, _, ev: &DiskEvent, cx| match ev {
+                DiskEvent::ShowInFolder(p) => cx.emit(DiskEvent::ShowInFolder(p.clone())),
+                DiskEvent::OpenInNewTab(p) => cx.emit(DiskEvent::OpenInNewTab(p.clone())),
+            }));
+            self.hardlinks = Some(view);
         }
         self.tab = tab;
         cx.notify();
@@ -441,7 +456,8 @@ impl Render for DiskUsageView {
             .rounded(theme::RADIUS_SM)
             .bg(p.pressed)
             .child(tab_seg("t-usage", t!("Kullanım"), Tab::Usage))
-            .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates));
+            .child(tab_seg("t-dupes", t!("Kopyalar"), Tab::Duplicates))
+            .child(tab_seg("t-hardlinks", t!("Sabit bağlantılar"), Tab::Hardlinks));
         let summary = format!(
             "{} · {}",
             format::size(t.weight(cur, metric)),
@@ -467,16 +483,19 @@ impl Render for DiskUsageView {
                     .child(seg("m-logical", t!("Boyut"), Metric::Logical))
                     .child(seg("m-disk", t!("Diskteki boyut"), Metric::OnDisk)),
             ));
-        // the Duplicates tab: the same header (its path is the folder searched), the tab's own view below
-        if tab == Tab::Duplicates
-            && let Some(d) = self.dupes.clone()
-        {
+        // the Duplicates / Hard links tabs: the same header (its path is the folder searched), the tab's own view below
+        let sub_tab = match tab {
+            Tab::Duplicates => self.dupes.clone().map(|d| d.into_any_element()),
+            Tab::Hardlinks => self.hardlinks.clone().map(|h| h.into_any_element()),
+            Tab::Usage => None,
+        };
+        if let Some(view) = sub_tab {
             return v_flex()
                 .size_full()
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|v, _: &MouseDownEvent, _, cx| v.back(cx)))
                 .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|v, _: &MouseDownEvent, _, cx| v.forward(cx)))
                 .child(header)
-                .child(div().flex_1().min_h_0().child(d))
+                .child(div().flex_1().min_h_0().child(view))
                 .into_any_element();
         }
 

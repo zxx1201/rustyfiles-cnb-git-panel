@@ -38,6 +38,7 @@ mod conflict_dialog;
 mod ctx_menu;
 mod nav_anim;
 mod disk_dupes;
+mod disk_hardlinks;
 mod disk_usage;
 pub mod dock;
 mod desktop_page;
@@ -1388,6 +1389,8 @@ pub fn main() {
         // add-on updates: looked for in the background, offered in the status bar (or installed, when the user wants that)
         if !bar_preview {
             addons_page::start_checks(cx);
+            // 硬链接的写时拆分守护：启动时载入 hardlinks.json 并监视已记录的硬链接组
+            disk_hardlinks::start_guard();
         }
         // HyperDownload's browser registration, when an older rustyfiles wrote it without an extension id this one knows
         if std::env::var_os("RUSTYFILES_MULTI_INSTANCE").is_none() && !bar_preview {

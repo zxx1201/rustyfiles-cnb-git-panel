@@ -1127,6 +1127,7 @@ fn toolbar_icon_of(key: &str) -> L {
         "share" => L::Share2,
         "delete" => L::Trash,
         "props" => L::Wrench,
+        "diskusage" => L::ChartPie,
         "edit" => L::FilePen,
         "terminal" => L::SquareTerminal,
         "terminaladmin" => L::ShieldCheck,
@@ -3771,7 +3772,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         move || {
             use crate::toolbar_layout::{Look, SEP};
             // (key, id, label, off unless asked for)
-            const BUTTONS: [(&str, &str, &str, bool); 31] = [
+            const BUTTONS: [(&str, &str, &str, bool); 32] = [
                 ("new", "tb-new", "Yeni", false),
                 ("newfolder", "tb-newfolder", "Yeni klasör", true),
                 ("cut", "tb-cut", "Kes", false),
@@ -3781,6 +3782,7 @@ fn appearance(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
                 ("share", "tb-share", "Paylaş", false),
                 ("delete", "tb-delete", "Sil", false),
                 ("props", "tb-props", "Özellikler", false),
+                ("diskusage", "tb-diskusage", "Disk kullanımını göster", false),
                 ("edit", "tb-edit", "Metin düzenleyicide düzenle", true),
                 ("terminal", "tb-terminal", "Terminalde aç", true),
                 ("terminaladmin", "tb-terminaladmin", "Terminalde yönetici olarak aç", true),
@@ -4698,6 +4700,20 @@ fn files(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
             s.duplicates_min_mb,
             std::iter::once((0, t!("Her boyut").to_string())).chain([1u32, 10, 100, 1024].into_iter().map(|m| (m, rf_core::format::size(m as u64 * 1024 * 1024)))).collect(),
             |s, v| s.duplicates_min_mb = v,
+        ),
+    ));
+
+    v.push(card(
+        p,
+        L::Link,
+        t!("Sabit bağlantılar için en küçük dosya"),
+        Some(t!("Disk kullanımının Sabit bağlantılar sekmesi bundan küçük dosyaları birleştirmez")),
+        dropdown(
+            "hardlinks-min",
+            p,
+            s.hardlinks_min_mb,
+            std::iter::once((0, t!("Her boyut").to_string())).chain([1u32, 10, 100, 1024].into_iter().map(|m| (m, rf_core::format::size(m as u64 * 1024 * 1024)))).collect(),
+            |s, v| s.hardlinks_min_mb = v,
         ),
     ));
 

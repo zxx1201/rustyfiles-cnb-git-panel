@@ -6382,6 +6382,15 @@ impl Workspace {
                     })
                     .into_any_element()
                 }),
+                // Disk usage of the current folder, in a tab of its own (moved here from the right-click menu)
+                "diskusage" => on("diskusage").then(|| {
+                    cmd("cb-diskusage", L::ChartPie, "Disk kullanımını göster", in_folder, look("diskusage"), cx, |this, w, cx| {
+                        if let Some(dir) = this.active_tab().read(cx).current_dir() {
+                            this.open_tab(Location::DiskUsage(dir), w, cx);
+                        }
+                    })
+                    .into_any_element()
+                }),
                 "edit" => extra("edit").then(|| {
                     cmd("cb-edit", L::FilePen, "Metin düzenleyicide düzenle  (F4)", has_sel, look("edit"), cx, |_, w, cx| w.dispatch_action(Box::new(EditFiles), cx)).into_any_element()
                 }),
