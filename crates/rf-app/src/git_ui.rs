@@ -56,6 +56,26 @@ fn show_sync_menu(view: View, root: PathBuf, remote: Option<String>, ahead: u32,
         ]);
     }
     {
+        // 组内扩展：Git 操作面板（状态 / 历史 / 体积 / 规则 / 备份 / 清理）
+        let root = root.clone();
+        items.push(Item::action(
+            "Git 操作面板…",
+            MenuIcon::Lucide(L::GitCommitHorizontal),
+            move |_, cx| crate::git_panel_view::open(root.clone(), cx),
+        ));
+        items.push(Item::Separator);
+    }
+    {
+        // 组内扩展：仓库体积（只读，数据来自 rf-gitops）
+        let root = root.clone();
+        items.push(Item::action(
+            "仓库体积…",
+            MenuIcon::Lucide(L::GitBranch),
+            move |_, cx| crate::git_size_view::open(root.clone(), cx),
+        ));
+        items.push(Item::Separator);
+    }
+    {
         let (view, root) = (view.clone(), root.clone());
         items.push(Item::action(t!("Değişiklikleri kaydet (commit)…"), MenuIcon::Lucide(L::GitCommitHorizontal), move |window, cx| commit_dialog(view.clone(), root.clone(), window, cx)));
     }
@@ -83,33 +103,116 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
     );
 }
 
-/// "Commit changes…": a message, then everything is staged and committed.
+/// "Commit changes…": 默认提交当前文件夹的全部改动，并可切换 addv / addxilinx / addgaoyun /
+/// addjingwei 等批量 add 方式（类型集来自本机 gitconfig，缺省时用预置类型集补齐）。
 fn commit_dialog(view: View, root: PathBuf, window: &mut Window, cx: &mut App) {
+    let modes = rf_gitops::ops::add_modes(&rf_gitops::ops::read_gitconfig_alias());
+    let addv = modes.first().cloned();
+    // 两行选项，避免一行塞八个分段按钮被对话框裁掉：
+    // 行1 = 加入方式（默认「当前文件夹全部改动」），行2 = 平台类型集（默认不切换）。
+    let row1 = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let row2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let platforms: Vec<rf_gitops::ops::AddMode> = modes.iter().skip(1).cloned().collect();
+    let mut platform_options: Vec<SharedString> = vec!["不切换".into()];
+    for m in &platforms {
+        platform_options.push(short_name(&m.name).into());
+    }
+
+    let preview = "将执行（按所选组合）：\n· 当前文件夹全部改动：git add -- .\n· addv：git add -- \"*.v\" \"*.sv\" …（全部类型集）\n· 平台类型集：git add -- 该集合的 *.扩展名\n然后：git commit -m \"<提交说明>\"\n\n（选了平台类型集时以它为准；完整命令行会在任务开始时原样显示；.gitignore 白名单之外的文件不会被加入）";
+
+    let (view2, root2) = (view.clone(), root.clone());
+    let addv2 = addv.clone();
+    let platforms2 = platforms.clone();
+    let (s1, s2) = (row1.clone(), row2.clone());
     let go = Button::new(t!("Kaydet"), Kind::Primary, move |msg, _, cx| {
         let msg = msg.unwrap_or_default().trim().to_string();
         if msg.is_empty() {
             return Err(t!("Ne değiştiğini kısaca yazın").into());
         }
-        let (root, view) = (root.clone(), view.clone());
-        let title = format!("{} {}", t!("Kaydediliyor:"), repo_name(&root));
-        crate::status_center::start_with(
-            cx,
-            title,
-            move |_| {
-                git::commit_all(&root, &msg)?;
-                Ok(true)
+        let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
+            Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
+            None if s1.get() == 0 => rf_gitops::ops::AddSpec::All,
+            None => match &addv2 {
+                Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
+                None => rf_gitops::ops::AddSpec::All,
             },
-            Some(Box::new(move |_, cx| refresh(&view, cx))),
-        );
+        };
+        let plan = rf_gitops::ops::plan_commit_with(&add, &msg, false);
+        run_plan(cx, plan, root2.clone(), view2.clone());
         Ok(())
     });
-    prompt::show(
+    prompt::show_with(
         t!("Değişiklikleri kaydet"),
-        Some(t!("Bu depodaki bütün değişiklikler (yeni dosyalar dahil) tek bir kayıt olarak saklanır.").to_string()),
+        Some(format!(
+            "默认提交当前文件夹（仓库根）里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"
+        )),
         Some((String::new(), t!("Örneğin: Kapak resmi güncellendi").to_string())),
+        vec![
+            prompt::Choice {
+                label: "加入方式".into(),
+                options: vec!["当前文件夹全部改动".into(), "addv（全部类型集）".into()],
+                selected: row1,
+            },
+            prompt::Choice {
+                label: "平台类型集".into(),
+                options: platform_options,
+                selected: row2,
+            },
+        ],
         vec![go, Button::cancel()],
         window,
         cx,
+    );
+}
+
+/// 平台别名在对话框里的短名（完整说明在类型集预览里）。
+fn short_name(alias: &str) -> &'static str {
+    match alias {
+        "addxilinx" => "Xilinx",
+        "addgaoyun" => "高云",
+        "addjingwei" => "京微",
+        "addother" => "其它",
+        "adddoc" => "文档",
+        _ => "其它",
+    }
+}
+
+/// 执行一个 `rf_gitops::ops::Plan`：Status Center 里逐条回显命令与输出，结束后刷新列表。
+fn run_plan(cx: &mut App, plan: rf_gitops::ops::Plan, root: PathBuf, view: View) {
+    let title = format!("{} {}", plan.title, repo_name(&root));
+    let commands = plan.commands_text();
+    crate::status_center::start_with(
+        cx,
+        title,
+        move |t| {
+            (t.on_progress)(0, 0, Some(format!("$ {commands}")));
+            let git = rf_gitops::Git::new();
+            let result = rf_gitops::ops::execute(&git, &root, &plan, &mut |line| {
+                (t.on_progress)(0, 0, Some(line.to_string()));
+            });
+            for step in &result.steps {
+                if !step.stdout.trim().is_empty() {
+                    (t.on_progress)(0, 0, Some(step.stdout.trim_end().to_string()));
+                }
+                if !step.stderr.trim().is_empty() {
+                    (t.on_progress)(0, 0, Some(step.stderr.trim_end().to_string()));
+                }
+            }
+            if let Some(step) = result.failed_command() {
+                let advice = rf_gitops::ops::explain(&step.stderr, &step.stdout);
+                let mut msg = format!("失败命令：{}\n{}", step.command, step.stderr.trim());
+                if let Some(a) = advice {
+                    msg.push('\n');
+                    msg.push_str(&a.headline);
+                    for n in a.next {
+                        msg.push_str(&format!("\n→ {n}"));
+                    }
+                }
+                return Err(anyhow::anyhow!(msg));
+            }
+            Ok(true)
+        },
+        Some(Box::new(move |_, cx| refresh(&view, cx))),
     );
 }
 

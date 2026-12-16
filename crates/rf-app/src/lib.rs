@@ -49,6 +49,8 @@ mod glass_watch;
 mod liquid;
 mod layout_panel;
 mod git_ui;
+mod git_panel_view;
+mod git_size_view;
 mod prompt;
 mod text_menu;
 mod hover_tip;

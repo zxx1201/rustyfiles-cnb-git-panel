@@ -21,6 +21,8 @@ path = "src/bin/directlook.rs"
 ureq = { version = "~3.5", features = ["socks-proxy"] }
 sha2.workspace = true
 rf-core.workspace = true
+# 组内扩展：仓库体积 / 规则审计 / 备份预检（纯逻辑，走 git CLI）
+rf-gitops.workspace = true
 # the Open/Save dialog request types (the DLL itself is a separate build output)
 rf-dialog = { path = "../rf-dialog" }
 rf-archive.workspace = true
