@@ -1,4 +1,4 @@
-//! 仓库体积窗口：三列数字（快照 / 历史未压缩 / 压缩后）+ 口径说明。
+﻿//! 仓库体积窗口：三列数字（快照 / 历史未压缩 / 压缩后）+ 口径说明。
 //!
 //! 入口：同步菜单 →「仓库体积…」。数据全部来自 `rf-gitops`，本文件不碰 Git。
 //! 扫描在独立线程进行（`rf-gitops` 是阻塞 API），线程通过 channel 回传进度，
@@ -24,6 +24,7 @@ use rf_gitops::size::{DirSize, SizeOptions};
 use rf_gitops::{Git, human_bytes};
 
 use crate::theme::Palette;
+use crate::{t, tf};
 
 struct Row {
     dir: String,
@@ -164,7 +165,7 @@ impl GitSizeView {
 
     fn cancel_scan(&mut self, cx: &mut Context<Self>) {
         self.cancel.store(true, Ordering::Relaxed);
-        self.phase = Phase::Failed("已取消（可再次点『重新扫描』）".to_string());
+        self.phase = Phase::Failed(t!("Cancelled (click \"Rescan\" to try again)").to_string());
         cx.notify();
     }
 }
@@ -198,7 +199,7 @@ fn scan(repo: &Path, cancel: &Arc<AtomicBool>, progress: &dyn Fn(u64)) -> Outcom
             objects: report.objects_scanned,
             from_cache: report.history_from_cache,
             elapsed_ms: started.elapsed().as_millis(),
-            note: report.history_error.map(|e| format!("历史列未完成：{e}")),
+            note: report.history_error.map(|e| tf!("The history column did not finish: {}", e)),
             error: None,
         },
         Err(e) => Outcome {
@@ -228,17 +229,17 @@ impl Render for GitSizeView {
             .child(self.repo.display().to_string());
 
         let status = match &self.phase {
-            Phase::Scanning if self.done > 0 => format!(
-                "扫描中…已处理 {} 个对象（历史列）；可随时取消，界面不会锁死",
+            Phase::Scanning if self.done > 0 => tf!(
+                "Scanning… {} objects processed (history column); cancel any time, the window stays responsive",
                 self.done
             ),
-            Phase::Scanning => "扫描中…正在读对象库（压缩后列与历史列一次算出）".to_string(),
-            Phase::Failed(e) => format!("未完成：{e}"),
+            Phase::Scanning => t!("Scanning… reading the object database (packed and history columns in one pass)").to_string(),
+            Phase::Failed(e) => tf!("Not finished: {}", e),
             Phase::Done if self.from_cache => {
-                format!("完成 · 缓存命中 · 用时 {} ms", self.elapsed_ms)
+                tf!("Done · cache hit · {} ms", self.elapsed_ms)
             }
-            Phase::Done => format!(
-                "完成 · {} 个 blob · 全量扫描 · 用时 {} ms",
+            Phase::Done => tf!(
+                "Done · {} blobs · full scan · {} ms",
                 self.objects, self.elapsed_ms
             ),
         };
@@ -251,7 +252,7 @@ impl Render for GitSizeView {
                     .cursor_pointer()
                     .text_sm()
                     .text_color(p.text)
-                    .child("重新扫描")
+                    .child(t!("Rescan"))
                     .on_click(cx.listener(|this, _, _, cx| this.scan(cx))),
             )
             .when(scanning, |d| {
@@ -261,7 +262,7 @@ impl Render for GitSizeView {
                         .cursor_pointer()
                         .text_sm()
                         .text_color(p.text)
-                        .child("取消")
+                        .child(t!("Cancel"))
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_scan(cx))),
                 )
             })
@@ -279,28 +280,28 @@ impl Render for GitSizeView {
                     .w(px(380.))
                     .text_xs()
                     .text_color(p.text)
-                    .child("目录"),
+                    .child(t!("Folder")),
             )
             .child(
                 div()
                     .w(px(120.))
                     .text_xs()
                     .text_color(p.text)
-                    .child("快照体积"),
+                    .child(t!("Snapshot size")),
             )
             .child(
                 div()
                     .w(px(150.))
                     .text_xs()
                     .text_color(p.text)
-                    .child("历史内容（未压缩）"),
+                    .child(t!("History (uncompressed)")),
             )
             .child(
                 div()
                     .w(px(150.))
                     .text_xs()
                     .text_color(p.text)
-                    .child("历史占用（压缩后 ≈）"),
+                    .child(t!("History on disk (packed ≈)")),
             );
 
         let mut list = v_flex().gap_0p5();
@@ -355,13 +356,13 @@ impl Render for GitSizeView {
                 div()
                     .text_xs()
                     .text_color(p.text)
-                    .child("没有可显示的目录（仓库可能为空，或扫描未完成）"),
+                    .child(t!("No folders to show (the repository may be empty or the scan unfinished)")),
             );
         }
 
         let known = self.total.history != DirSize::UNKNOWN;
-        let total_line = format!(
-            "总计：快照 {} · 历史内容（未压缩）{} · 历史占用（压缩后 ≈）{}",
+        let total_line = tf!(
+            "Total: snapshot {} · history (uncompressed) {} · history on disk (packed ≈) {}",
             human_bytes(self.total.snapshot),
             if known {
                 human_bytes(self.total.history)
@@ -382,19 +383,19 @@ impl Render for GitSizeView {
             div()
                 .text_xs()
                 .text_color(p.text)
-                .child("仓库体积（本地对象库 = 已推送历史）：Git 没有『远程侧目录体积』查询，这里的压缩后数值来自本地对象库，等价于已推送的历史；CNB / GitHub 网页上显示的仓库大小与它同一口径，通常相差几个百分点。"),
+                .child(t!("Repository size (local object database = pushed history): Git cannot query folder sizes on the remote; the packed numbers here come from the local object database, which is the pushed history. The size CNB / GitHub shows follows the same rule and usually differs by a few percent.")),
         );
         foot = foot.child(
             div()
                 .text_xs()
                 .text_color(p.text)
-                .child("快照 = 当前 HEAD 下该目录被跟踪文件的 blob 字节和；历史内容 = 全部历史 blob 去重后的未压缩字节和（同一内容只计首次出现的路径，所以各目录之和 ≤ 总量）；历史占用（压缩后）= 同一批 blob 在对象库里的实际磁盘字节（`cat-file %(objectsize:disk)`，含 pack 压缩与增量），逐级目录按路径归集。"),
+                .child(t!("Snapshot = blob bytes of the files tracked in this folder under HEAD; History = the uncompressed bytes of every distinct blob in all history (one blob counts for its first path, so folder sums ≤ the total); on disk (packed) = the same blobs' real disk bytes (`cat-file %(objectsize:disk)`, with pack compression and deltas), summed into every parent folder.")),
         );
         foot = foot.child(
             div()
                 .text_xs()
                 .text_color(p.text)
-                .child("默认按历史占用（未压缩）降序；『已删除但仍占空间』的目录可用历史内容 − 快照体积 判断。本窗口不修改仓库。"),
+                .child(t!("Sorted by history (uncompressed), largest first; a folder whose history exceeds its snapshot holds deleted content. This window does not change the repository.")),
         );
         if let Some(note) = &self.note {
             foot = foot.child(div().text_xs().text_color(p.text).child(note.clone()));
@@ -445,7 +446,7 @@ impl Render for GitSizeWindow {
                             .items_center()
                             .text_xs()
                             .text_color(p.text)
-                            .child("仓库体积（本地对象库 = 已推送历史）"),
+                            .child(t!("Repository size (local object database = pushed history)")),
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.view.clone()))
@@ -464,7 +465,7 @@ pub fn open(repo: PathBuf, cx: &mut App) {
         ..gpui_kit::component::TitleBar::window_options()
     };
     match cx.open_window(options, move |window, cx| {
-        window.set_window_title("仓库体积");
+        window.set_window_title(t!("Repository size"));
         let repo = repo.clone();
         let view = cx.new(move |cx| GitSizeView::new(repo, cx));
         cx.new(|_| GitSizeWindow { view })

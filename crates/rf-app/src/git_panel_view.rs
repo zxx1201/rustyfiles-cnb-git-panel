@@ -1,4 +1,4 @@
-//! Git 操作面板：一个窗口覆盖规格 §3（操作）、§4.1（状态）、§4.3（规则）、§5（备份引导）
+﻿//! Git 操作面板：一个窗口覆盖规格 §3（操作）、§4.1（状态）、§4.3（规则）、§5（备份引导）
 //! 与历史清理。
 //!
 //! 分工：
@@ -25,6 +25,7 @@ use rf_gitops::Git;
 use crate::git_size_view::GitSizeView;
 use crate::prompt::{self, Button, Kind};
 use crate::theme::Palette;
+use crate::{t, tf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -48,12 +49,12 @@ impl Tab {
 
     fn label(self) -> &'static str {
         match self {
-            Tab::Status => "状态",
-            Tab::Residue => "历史残留",
-            Tab::Volume => "体积",
-            Tab::Rules => "规则",
-            Tab::Backup => "备份上传",
-            Tab::Cleanup => "历史清理",
+            Tab::Status => t!("Status"),
+            Tab::Residue => t!("History leftovers"),
+            Tab::Volume => t!("Size"),
+            Tab::Rules => t!("Rules"),
+            Tab::Backup => t!("Backup upload"),
+            Tab::Cleanup => t!("History cleanup"),
         }
     }
 }
@@ -86,17 +87,17 @@ impl RuleKind {
 
     fn title(self) -> &'static str {
         match self {
-            RuleKind::Ignore => ".gitignore · 白名单",
-            RuleKind::Hook => "pre-commit · 钩子",
-            RuleKind::Alias => "addv · 别名类型集",
+            RuleKind::Ignore => t!(".gitignore · allowlist"),
+            RuleKind::Hook => t!("pre-commit · hook"),
+            RuleKind::Alias => t!("addv · alias type set"),
         }
     }
 
     fn desc(self) -> &'static str {
         match self {
-            RuleKind::Ignore => "先忽略一切（*），再逐个放行——决定哪些文件可能被 Git 看见",
-            RuleKind::Hook => "提交前检查暂存区扩展名，不在白名单的一律拦截",
-            RuleKind::Alias => "按白名单类型批量 git add；同类型集另有 addxilinx / addgaoyun / addjingwei 等",
+            RuleKind::Ignore => t!("Ignore everything (*), then allow types one by one — this decides what Git can see"),
+            RuleKind::Hook => t!("Checks the staged file extensions before a commit and blocks anything not on the allowlist"),
+            RuleKind::Alias => t!("git add by allowlist types; the same type set backs addxilinx / addgaoyun / addjingwei and the others"),
         }
     }
 }
@@ -365,8 +366,9 @@ impl GitPanel {
             self.conflict_hunks = ops::parse_conflicts(&text);
             self.conflict_takes = vec![ops::Take::Ours; self.conflict_hunks.len()];
             if self.conflict_hunks.is_empty() {
-                self.conflict_note = Some(format!(
-                    "{path} 里没有标准冲突标记（二进制冲突或已手工改过）：可用下面的『整份取 ours/theirs』。"
+                self.conflict_note = Some(tf!(
+                    "No standard conflict markers in {} (a binary conflict, or it was already edited by hand): use whole file as ours/theirs below.",
+                    path
                 ));
             }
         }
@@ -401,8 +403,8 @@ impl GitPanel {
         };
         self.output_title = plan.title.clone();
         let is_purge = plan.title.contains("彻底删除");
-        self.output = format!(
-            "影响范围：{}\n\n将执行：\n{}\n\n执行中…\n",
+        self.output = tf!(
+            "Scope: {}\n\nCommands:\n{}\n\nRunning…\n",
             plan.affects_text(),
             plan.commands_text()
         );
@@ -417,8 +419,8 @@ impl GitPanel {
                 if let Some((repo_copy, sources, target)) = copy {
                     match ops::copy_sources(&repo_copy, &sources, &target) {
                         Ok(dirs) => {
-                            let _ = tx_line.unbounded_send(Msg::Line(format!(
-                                "已复制 {} 个源目录到 {}/（复制完成，开始执行 git 命令）",
+                            let _ = tx_line.unbounded_send(Msg::Line(tf!(
+                                "Copied {} source folders to {}/ (copy done, running the git commands)",
                                 dirs.len(),
                                 target
                             )));
@@ -457,8 +459,9 @@ impl GitPanel {
                     Msg::CopyFailed(e) => {
                         let _ = this.update(cx, |v, cx| {
                             v.busy = false;
-                            v.output.push_str(&format!(
-                                "\n复制失败：{e}\n未执行任何 git 命令（仓库未被改动，临时目录保留）。\n"
+                            v.output.push_str(&tf!(
+                                "\nCopy failed: {}\nNo git command was run (the repository is unchanged, the temporary folder stays).\n",
+                                e
                             ));
                             if is_backup {
                                 append_backup_log(&format!(
@@ -476,7 +479,7 @@ impl GitPanel {
                             v.busy = false;
                             v.output = r.report();
                             if let Some(step) = r.failed_command() {
-                                v.output.push_str(&format!("失败命令：{}\n", step.command));
+                                v.output.push_str(&tf!("Failed command: {}\n", step.command));
                                 if let Some(a) = ops::explain(&step.stderr, &step.stdout) {
                                     v.output.push_str(&format!("\n{}\n", a.headline));
                                     for n in a.next {
@@ -499,7 +502,7 @@ impl GitPanel {
                                         let _ = std::fs::remove_dir_all(temp);
                                     });
                                     v.backup_note = Some(
-                                        "临时解压目录已删除（日志保留，可『导出备份日志…』）"
+                                        t!("The temporary extract folder is deleted (the log stays; use \"Export backup log…\")")
                                             .to_string(),
                                     );
                                 }
@@ -522,19 +525,19 @@ impl GitPanel {
 
     /// 确认卡片：完整命令 + 影响范围。
     fn confirm_plan(&mut self, plan: Plan, window: &mut Window, cx: &mut Context<Self>) {
-        let message = format!(
-            "影响范围：{}\n\n将要执行的完整命令：\n{}\n\n执行结果会原样显示在下方（stdout / stderr 都不改写）。",
+        let message = tf!(
+            "Scope: {}\n\nThe exact commands:\n{}\n\nThe output is shown unchanged below (stdout / stderr are not rewritten).",
             if plan.affects.is_empty() {
-                "（未声明）".to_string()
+                t!("(not declared)").to_string()
             } else {
                 plan.affects_text()
             },
             plan.commands_text()
         );
         let label = if plan.danger == Danger::Destructive {
-            "确认执行（不可撤销）"
+            t!("Run (cannot be undone)")
         } else {
-            "执行"
+            t!("Run")
         };
         let this = cx.entity().downgrade();
         let p = plan.clone();
@@ -723,11 +726,11 @@ impl Render for GitPanel {
             .gap_3()
             .items_center()
             .child(
-                div().text_sm().text_color(p.text).child(format!(
-                    "{}  ·  分支 {}  ↑{} ↓{}",
+                div().text_sm().text_color(p.text).child(tf!(
+                    "{}  ·  branch {}  ↑{} ↓{}",
                     self.repo.display(),
                     if self.branch.is_empty() {
-                        "（无）"
+                        t!("(none)")
                     } else {
                         &self.branch
                     },
@@ -741,7 +744,7 @@ impl Render for GitPanel {
                     .text_color(p.text_secondary)
                     .child(match &self.remote {
                         Some(r) => format!("origin: {r}"),
-                        None => "未连接远程仓库".to_string(),
+                        None => t!("No remote repository").to_string(),
                     }),
             );
 
@@ -781,16 +784,16 @@ impl Render for GitPanel {
                                     .text_xs()
                                     .text_color(p.text_secondary)
                                     .child(if self.output_title.is_empty() {
-                                        "命令输出".to_string()
+                                        t!("Command output").to_string()
                                     } else {
-                                        format!("命令输出 · {}", self.output_title)
+                                        tf!("Command output · {}", self.output_title)
                                     }),
                             )
                             .when(!self.output.is_empty(), |d| {
                                 d.child(div().ml_auto().text_xs().text_color(p.text_secondary).child(if self.busy {
-                                    "执行中…"
+                                    t!("Running…")
                                 } else {
-                                    "完成"
+                                    t!("Done")
                                 }))
                             }),
                     )
@@ -805,7 +808,7 @@ impl Render for GitPanel {
                             .text_color(p.text)
                             .whitespace_normal()
                             .child(if self.output.is_empty() {
-                                "这里原样显示每个写操作的 stdout / stderr；失败时会追加『哪里错了 + 下一步做什么』。".to_string()
+                                t!("Every write operation's stdout / stderr appears here unchanged; on failure it adds \"what went wrong + what to do next\".").to_string()
                             } else {
                                 self.output.clone()
                             }),
@@ -863,9 +866,9 @@ impl GitPanel {
                         d.text_color(p.text_secondary).hover(|s| s.bg(p.hover))
                     })
                     .child(if ignored_on {
-                        "已列出 ignored".to_string()
+                        t!("ignored files listed").to_string()
                     } else {
-                        format!("ignored 默认隐藏（{} 个，点击列出）", self.counts.ignored)
+                        tf!("ignored files are hidden by default ({}; click to list)", self.counts.ignored)
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.include_ignored = !this.include_ignored;
@@ -876,8 +879,8 @@ impl GitPanel {
             row
         };
 
-        let counts = div().text_xs().text_color(p.text_secondary).child(format!(
-            "已暂存 {} · 已修改 {} · 已删除 {} · 重命名 {} · 冲突 {} · 未跟踪 {} · 已忽略 {}",
+        let counts = div().text_xs().text_color(p.text_secondary).child(tf!(
+            "Staged {} · Modified {} · Deleted {} · Renamed {} · Conflicted {} · Untracked {} · Ignored {}",
             self.counts.staged,
             self.counts.modified,
             self.counts.deleted,
@@ -890,11 +893,11 @@ impl GitPanel {
         let actions = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "刷新", "gp-refresh", cx, |v, _, cx| {
+            .child(btn(p, t!("Refresh"), "gp-refresh", cx, |v, _, cx| {
                 v.loaded = false;
                 v.reload(cx);
             }))
-            .child(btn(p, "加入暂存", "gp-add", cx, |v, window, cx| {
+            .child(btn(p, t!("Stage"), "gp-add", cx, |v, window, cx| {
                 let mut paths = v.selected_paths();
                 if paths.is_empty() {
                     paths = v
@@ -905,14 +908,14 @@ impl GitPanel {
                         .collect();
                 }
                 if paths.is_empty() {
-                    v.output = "没有可加入暂存的文件".into();
+                    v.output = t!("No files to stage").into();
                     cx.notify();
                     return;
                 }
                 let plan = ops::plan_add(&paths);
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "移出暂存", "gp-unstage", cx, |v, window, cx| {
+            .child(btn(p, t!("Unstage"), "gp-unstage", cx, |v, window, cx| {
                 let paths: Vec<String> = if v.checked.is_empty() {
                     v.entries
                         .iter()
@@ -923,14 +926,14 @@ impl GitPanel {
                     v.selected_paths()
                 };
                 if paths.is_empty() {
-                    v.output = "没有已暂存的文件".into();
+                    v.output = t!("No staged files").into();
                     cx.notify();
                     return;
                 }
                 let plan = ops::plan_unstage(&paths);
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "白名单批量 add", "gp-addv", cx, |v, window, cx| {
+            .child(btn(p, t!("Allowlist add"), "gp-addv", cx, |v, window, cx| {
                 let types = v
                     .audit
                     .as_ref()
@@ -938,14 +941,14 @@ impl GitPanel {
                     .or_else(|| v.audit.as_ref().map(|a| a.gitignore_types.clone()))
                     .unwrap_or_default();
                 if types.is_empty() {
-                    v.output = "读不到白名单类型集：先到『规则』页看一眼 .gitignore / addv".into();
+                    v.output = t!("Cannot read the allowlist types: check .gitignore / addv on the Rules page").into();
                     cx.notify();
                     return;
                 }
                 let plan = ops::plan_add_types(&types);
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "放弃所选…", "gp-discard", cx, |v, window, cx| {
+            .child(btn(p, t!("Discard selected…"), "gp-discard", cx, |v, window, cx| {
                 let mut tracked = Vec::new();
                 let mut untracked = Vec::new();
                 for path in v.checked.iter() {
@@ -958,18 +961,18 @@ impl GitPanel {
                     }
                 }
                 if tracked.is_empty() && untracked.is_empty() {
-                    v.output = "先在上面的列表里点选要放弃的文件".into();
+                    v.output = t!("Pick the files to discard in the list above first").into();
                     cx.notify();
                     return;
                 }
                 let plan = ops::plan_discard(&tracked, &untracked);
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "全部放弃…", "gp-discard-all", cx, |v, window, cx| {
+            .child(btn(p, t!("Discard all…"), "gp-discard-all", cx, |v, window, cx| {
                 let plan = ops::plan_discard_all(true);
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "提交更改…", "gp-commit", cx, |v, window, cx| {
+            .child(btn(p, t!("Commit changes…"), "gp-commit", cx, |v, window, cx| {
                 v.commit_dialog(window, cx);
             }));
 
@@ -977,20 +980,20 @@ impl GitPanel {
         let extras = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "储藏…", "gp-stash", cx, |v, window, cx| {
+            .child(btn(p, t!("Stash…"), "gp-stash", cx, |v, window, cx| {
                 v.stash_dialog(window, cx);
             }))
-            .child(btn(p, "标签…", "gp-tags", cx, |v, window, cx| {
+            .child(btn(p, t!("Tags…"), "gp-tags", cx, |v, window, cx| {
                 v.tags_dialog(window, cx);
             }))
-            .child(btn(p, "合并…", "gp-merge", cx, |v, window, cx| {
+            .child(btn(p, t!("Merge…"), "gp-merge", cx, |v, window, cx| {
                 v.merge_dialog(window, cx);
             }))
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("合并有冲突时会自动出现在下方『冲突』区（逐块选 ours/theirs/both）。"),
+                    .child(t!("Merge conflicts show up in the \"Conflicts\" area below (pick ours/theirs/both per block).")),
             );
 
         let conflict = (self.counts.conflicted > 0).then(|| self.render_conflict(p, cx));
@@ -1014,7 +1017,7 @@ impl GitPanel {
                 .p_2()
                 .text_xs()
                 .text_color(p.text_secondary)
-                .child("当前筛选下没有文件。ignored 默认隐藏；需要时点上面的『ignored 默认隐藏』。")
+                .child(t!("No files under the current filter. Ignored files are hidden; click \"ignored hidden by default\" above when you need them."))
         });
 
         v_flex()
@@ -1142,7 +1145,7 @@ impl GitPanel {
                                     this.checked.insert(path.clone());
                                 }
                                 this.selected_file = Some(path.clone());
-                                this.diff_title = format!("工作区差异 · {path}");
+                                this.diff_title = tf!("Workspace diff · {}", path);
                                 this.load_diff(&path, cx);
                                 cx.notify();
                             }))
@@ -1162,14 +1165,14 @@ impl GitPanel {
             let git = Git::new();
             let text = ops::diff_file(&git, &repo, &path, false)
                 .or_else(|_| ops::diff_file(&git, &repo, &path, true))
-                .unwrap_or_else(|e| format!("无法读取差异：{e:#}"));
+                .unwrap_or_else(|e| tf!("Cannot read the diff: {}", format!("{e:#}")));
             let _ = tx.unbounded_send(text);
         });
         self._task = Some(cx.spawn(async move |this, cx| {
             if let Some(t) = rx.next().await {
                 let _ = this.update(cx, |v, cx| {
                     v.diff = if t.trim().is_empty() {
-                        "（没有文本差异：可能是二进制文件，或改动在另一侧）".to_string()
+                        t!("(no text diff: it may be binary, or the change is on the other side)").to_string()
                     } else {
                         t
                     };
@@ -1208,7 +1211,7 @@ impl GitPanel {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("点左边一行文件或一个提交，这里显示差异（+ 绿 / - 红）。"),
+                    .child(t!("Select a file row on the left to see its diff here (+ green / - red).")),
             );
         }
         v_flex()
@@ -1235,7 +1238,7 @@ impl GitPanel {
         }
         self.residue_scanning = true;
         self.residue_note =
-            Some("扫描中…（rev-list --objects --all；大仓库可能要一会儿）".into());
+            Some(t!("Scanning… (rev-list --objects --all; a large repository takes a while)").into());
         cx.notify();
         let repo = self.repo.clone();
         let (tx, mut rx) = mpsc::unbounded::<Result<
@@ -1269,7 +1272,7 @@ impl GitPanel {
                             v.residue_note = None;
                             v.prune_residue_checked();
                         }
-                        Err(e) => v.residue_note = Some(format!("扫描失败：{e}")),
+                        Err(e) => v.residue_note = Some(tf!("Scan failed: {}", e)),
                     }
                     cx.notify();
                 });
@@ -1308,8 +1311,8 @@ impl GitPanel {
                 .child(label)
         };
         let existing_tab = subtab(
-            format!(
-                "现有文件 {}（{}）",
+            tf!(
+                "Existing files {} ({})",
                 n_tracked,
                 rf_gitops::human_bytes(tracked_bytes)
             ),
@@ -1321,8 +1324,8 @@ impl GitPanel {
             cx.notify();
         }));
         let deleted_tab = subtab(
-            format!(
-                "已删除文件 {}（{}）",
+            tf!(
+                "Deleted files {} ({})",
                 n_deleted,
                 rf_gitops::human_bytes(deleted_bytes)
             ),
@@ -1337,22 +1340,22 @@ impl GitPanel {
         let mut tools = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "重新扫描", "gp-res-refresh", cx, |v, _, cx| {
+            .child(btn(p, t!("Rescan"), "gp-res-refresh", cx, |v, _, cx| {
                 v.scan_residue(cx);
             }));
         if view == ResidueView::Deleted {
             tools = tools
-                .child(btn(p, "全选", "gp-res-all", cx, |v, _, cx| {
+                .child(btn(p, t!("Select all"), "gp-res-all", cx, |v, _, cx| {
                     v.residue_checked = v.residue_deleted.iter().map(|f| f.path.clone()).collect();
                     cx.notify();
                 }))
-                .child(btn(p, "清空", "gp-res-none", cx, |v, _, cx| {
+                .child(btn(p, t!("Clear"), "gp-res-none", cx, |v, _, cx| {
                     v.residue_checked.clear();
                     cx.notify();
                 }))
                 .child(btn(
                     p,
-                    "删除所选（改写历史）…",
+                    t!("Delete selected (rewrite history)…"),
                     "gp-res-purge",
                     cx,
                     |v, window, cx| {
@@ -1360,17 +1363,17 @@ impl GitPanel {
                     },
                 ));
         }
-        tools = tools.child(btn(p, "体积窗口", "gp-res-size", cx, |v, _, cx| {
+        tools = tools.child(btn(p, t!("Size window"), "gp-res-size", cx, |v, _, cx| {
             crate::git_size_view::open(v.repo.clone(), cx);
         }));
 
         let hint = match view {
-            ResidueView::Existing => format!(
-                "HEAD 里被跟踪的文件按大小降序；合计 {}。这些文件要留在仓库里，删除/压缩请用『体积』页或 Git LFS。",
+            ResidueView::Existing => tf!(
+                "Files tracked in HEAD, largest first; {} in total. These stay in the repository; use the Size page or Git LFS to shrink them.",
                 rf_gitops::human_bytes(tracked_bytes)
             ),
-            ResidueView::Deleted => format!(
-                "历史里出现过、HEAD 已经没有的文件按最大版本大小降序；合计 {}（压缩后约 {}）。勾选后可以彻底删除，真正释放历史体积。",
+            ResidueView::Deleted => tf!(
+                "Files that appeared in history but are gone from HEAD, by largest version; {} in total (about {} packed). Tick them to delete them for good and free history space.",
                 rf_gitops::human_bytes(deleted_bytes),
                 rf_gitops::human_bytes(deleted_disk)
             ),
@@ -1384,8 +1387,8 @@ impl GitPanel {
         let sel_bytes: u64 = selected.iter().map(|f| f.bytes).sum();
         let sel_disk: u64 = selected.iter().map(|f| f.disk).sum();
         let selection_line = (view == ResidueView::Deleted).then(|| {
-            format!(
-                "已选 {} 个 · 最大版本合计 {} · 压缩后约 {} · 历史版本 {} 个",
+            tf!(
+                "{} selected · largest versions {} · about {} packed · {} historical versions",
                 selected.len(),
                 rf_gitops::human_bytes(sel_bytes),
                 rf_gitops::human_bytes(sel_disk),
@@ -1414,10 +1417,10 @@ impl GitPanel {
             .px_1()
             .text_xs()
             .text_color(p.text_secondary)
-            .child(div().w(px(16.)).flex_shrink_0().child("选"))
-            .child(div().flex_1().min_w_0().child("路径（按大小降序）"))
-            .child(div().w(px(90.)).flex_shrink_0().child("大小"))
-            .child(div().w(px(170.)).flex_shrink_0().child("详情"));
+            .child(div().w(px(16.)).flex_shrink_0().child(t!("Pick")))
+            .child(div().flex_1().min_w_0().child(t!("Path (largest first)")))
+            .child(div().w(px(90.)).flex_shrink_0().child(t!("Size")))
+            .child(div().w(px(170.)).flex_shrink_0().child(t!("Details")));
 
         let empty = (n == 0).then(|| {
             div()
@@ -1425,9 +1428,9 @@ impl GitPanel {
                 .text_xs()
                 .text_color(p.text_secondary)
                 .child(match view {
-                    ResidueView::Existing => "HEAD 里没有文件（空仓库？）".to_string(),
+                    ResidueView::Existing => t!("No files in HEAD (empty repository?)").to_string(),
                     ResidueView::Deleted => {
-                        "没有历史残留：所有出现过的文件都还在 HEAD 里。".to_string()
+                        t!("No history leftovers: every file that ever appeared is still in HEAD.").to_string()
                     }
                 })
         });
@@ -1439,14 +1442,14 @@ impl GitPanel {
                 div()
                     .text_sm()
                     .text_color(p.text)
-                    .child("历史残留文件（按大小排序）"),
+                    .child(t!("History leftovers (sorted by size)")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .whitespace_normal()
-                    .child("『现有文件』= HEAD 里被跟踪的文件；『已删除文件』= 历史里出现过、HEAD 已经没有的残留。删除残留会重写全部历史（filter-repo / filter-branch），所有提交哈希都会变，强推需要你自己执行。"),
+                    .child(t!("\"Existing files\" are tracked in HEAD; \"Deleted files\" appeared in history and are gone from HEAD. Deleting leftovers rewrites all history (filter-repo / filter-branch) and changes every commit hash; you run the force push yourself.")),
             )
             .child(h_flex().gap_2().items_center().child(existing_tab).child(deleted_tab))
             .child(tools)
@@ -1498,8 +1501,8 @@ impl GitPanel {
                     (
                         f.path.clone(),
                         f.bytes,
-                        format!(
-                            "{} 个版本 · 磁盘 {}",
+                        tf!(
+                            "{} versions · {} on disk",
                             f.versions,
                             rf_gitops::human_bytes(f.disk)
                         ),
@@ -1577,7 +1580,7 @@ impl GitPanel {
     fn residue_purge_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.residue_checked.iter().cloned().collect();
         if paths.is_empty() {
-            self.residue_note = Some("先在『已删除文件』列表里点选要删除的路径".into());
+            self.residue_note = Some(t!("Tick the paths to delete in the \"Deleted files\" list first").into());
             cx.notify();
             return;
         }
@@ -1603,11 +1606,11 @@ impl GitPanel {
         let guide = ops::purge_push_guide().join("\n");
         let this = cx.entity().downgrade();
         let go = Button::new(
-            "我已了解风险，执行（需输入 DELETE）",
+            t!("I understand the risk, run it (type DELETE)"),
             Kind::Danger,
             move |value, window, cx| {
                 if value.unwrap_or_default().trim() != "DELETE" {
-                    return Err("请输入大写 DELETE 才能继续".into());
+                    return Err(t!("Type DELETE in capitals to continue").into());
                 }
                 let plan = plan.clone();
                 let _ = window;
@@ -1616,14 +1619,16 @@ impl GitPanel {
             },
         );
         prompt::show(
-            "删除历史残留（会改写所有提交哈希）",
-            Some(format!(
-                "将要删除 {} 个路径（最大版本合计 {}，压缩后约 {}，历史版本 {} 个）：\n{}\n\n将要执行的命令：\n{commands}\n\n执行后，所有同事的旧 clone 都需要重新获取。\n强推需要你自己执行（本工具不代执行）：\n{guide}\n\n确认请在上框输入 DELETE。",
+            t!("Delete history leftovers (rewrites every commit hash)"),
+            Some(tf!(
+                "{} paths will be deleted (largest versions {}, about {} packed, {} historical versions):\n{}\n\nCommands:\n{}\n\nEvery colleague's old clone must be fetched again.\nRun the force push yourself (this tool does not):\n{}\n\nType DELETE above to confirm.",
                 paths.len(),
                 rf_gitops::human_bytes(bytes),
                 rf_gitops::human_bytes(disk),
                 versions,
-                preview
+                preview,
+                commands,
+                guide
             )),
             Some((String::new(), "DELETE".into())),
             vec![go, Button::cancel()],
@@ -1688,7 +1693,7 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         if old == new {
-            self.rule_note = Some("内容没有变化，未写入".into());
+            self.rule_note = Some(t!("Nothing changed, not written").into());
             cx.notify();
             return;
         }
@@ -1701,8 +1706,8 @@ impl GitPanel {
         }
         match std::fs::write(&path, new) {
             Ok(()) => {
-                self.rule_note = Some(format!(
-                    "已写入 {}\n{}\n（改前备份 {}）",
+                self.rule_note = Some(tf!(
+                    "Written to {}\n{}\n(backup of the old text: {})",
                     path.display(),
                     diff_summary(old, new),
                     backup.display()
@@ -1711,7 +1716,7 @@ impl GitPanel {
                 self.reload(cx);
             }
             Err(e) => {
-                self.rule_note = Some(format!("写入 {} 失败：{e}", path.display()));
+                self.rule_note = Some(tf!("Cannot write {}: {}", path.display(), e));
                 cx.notify();
             }
         }
@@ -1723,8 +1728,8 @@ impl GitPanel {
         match self.rule_after(kind, &set) {
             Some((path, old, new)) => self.apply_rule_write(path, &old, &new, cx),
             None => {
-                self.rule_note = Some(format!(
-                    "{} 不存在，仓库里也没有 myhooks/pre-commit 模板：请先把模板复制到该路径",
+                self.rule_note = Some(tf!(
+                    "{} does not exist and the repository has no myhooks/pre-commit template: copy the template there first",
                     self.rule_file_path(kind).display()
                 ));
                 cx.notify();
@@ -1746,15 +1751,15 @@ impl GitPanel {
         let diff = diff_summary(&old, &new);
         let this = cx.entity().downgrade();
         let path_for_msg = path.clone();
-        let go = Button::new("写入 ~/.gitconfig", Kind::Primary, move |_, _, cx| {
+        let go = Button::new(t!("Write ~/.gitconfig"), Kind::Primary, move |_, _, cx| {
             let (path, old, new) = (path.clone(), old.clone(), new.clone());
             let _ = this.update(cx, |v, cx| v.apply_rule_write(path, &old, &new, cx));
             Ok(())
         });
         prompt::show(
-            "生成 5 套平台别名（写前预览）",
-            Some(format!(
-                "文件：{}\n将写入：{}\n\n差异预览：\n{}\n\n只替换/追加这些别名的行，其它内容不动；写前自动备份 .rf-bak。",
+            t!("Generate 5 platform alias sets (preview before writing)"),
+            Some(tf!(
+                "File: {}\nWill be written: {}\n\nDiff preview:\n{}\n\nOnly these alias lines are replaced or added; everything else stays. A .rf-bak backup is written first.",
                 path_for_msg.display(),
                 names.join(" / "),
                 diff
@@ -1769,7 +1774,7 @@ impl GitPanel {
     fn add_type_dialog(&mut self, kind: RuleKind, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity().downgrade();
         let file = self.rule_file_path(kind).display().to_string();
-        let go = Button::new("添加并写入", Kind::Primary, move |value, _, cx| {
+        let go = Button::new(t!("Add and write"), Kind::Primary, move |value, _, cx| {
             let raw = value.unwrap_or_default();
             let types: Vec<String> = raw
                 .split(|c: char| c == ',' || c == ';' || c == '、' || c.is_whitespace())
@@ -1782,13 +1787,13 @@ impl GitPanel {
                 .filter(|s| !s.is_empty())
                 .collect();
             if types.is_empty() {
-                return Err("至少输入一个扩展名（不含点，例如 v,xdc）".into());
+                return Err(t!("Enter at least one extension (no dot, e.g. v,xdc)").into());
             }
             if let Some(bad) = types
                 .iter()
                 .find(|t| !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '+'))
             {
-                return Err(format!("扩展名不合法：{bad}"));
+                return Err(tf!("Invalid extension: {}", bad));
             }
             let _ = this.update(cx, |v, cx| {
                 let mut set = v.rule_set(kind);
@@ -1801,11 +1806,12 @@ impl GitPanel {
             Ok(())
         });
         prompt::show(
-            format!("添加类型 · {}", kind.title()),
-            Some(format!(
-                "写入文件：{file}\n\n输入要放行的扩展名（不含点，逗号或空格分隔，可一次输入多个）。保存后立即写回文件，并留一份 .rf-bak 备份。"
+            tf!("Add type · {}", kind.title()),
+            Some(tf!(
+                "File to write: {}\n\nEnter the extensions to allow (no dot; commas or spaces, several at once). They are written back as soon as you save, with a .rf-bak backup of the old text.",
+                file
             )),
-            Some((String::new(), "例如：v,xdc,bit".into())),
+            Some((String::new(), t!("e.g. v,xdc,bit").into())),
             vec![go, Button::cancel()],
             window,
             cx,
@@ -1856,7 +1862,7 @@ impl GitPanel {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("（还没有类型；点右侧『添加类型』）"),
+                    .child(t!("(no types yet; click \"Add type\" on the right)")),
             );
         }
 
@@ -1884,7 +1890,7 @@ impl GitPanel {
                             .text_xs()
                             .text_color(p.accent)
                             .cursor_pointer()
-                            .child("+ 添加类型")
+                            .child(t!("+ Add type"))
                             .on_click(cx.listener(move |v, _, window, cx| {
                                 v.add_type_dialog(kind, window, cx);
                             })),
@@ -1895,15 +1901,15 @@ impl GitPanel {
                             .text_xs()
                             .text_color(p.text_secondary)
                             .cursor_pointer()
-                            .child("用记事本打开")
+                            .child(t!("Open in Notepad"))
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 let path = v.rule_file_path(kind);
                                 if !path.exists() {
                                     if let Some(parent) = path.parent() {
                                         let _ = rf_win::shell::open(parent);
                                     }
-                                    v.rule_note = Some(format!(
-                                        "{} 不存在，已打开所在文件夹",
+                                    v.rule_note = Some(tf!(
+                                        "{} does not exist; opened its folder",
                                         path.display()
                                     ));
                                 } else if rf_win::shell::run_program(
@@ -1923,7 +1929,7 @@ impl GitPanel {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!("{} 类 · {path_text}", types.len())),
+                    .child(tf!("{} types · {}", types.len(), path_text)),
             )
             .child(chips)
             .into_any_element()
@@ -1934,7 +1940,7 @@ impl GitPanel {
             .audit
             .as_ref()
             .map(|a| a.summary())
-            .unwrap_or_else(|| "尚未读取规则".to_string());
+            .unwrap_or_else(|| t!("Rules not read yet").to_string());
         let consistent = self.audit.as_ref().is_some_and(|a| a.is_consistent());
         let summary_color = if consistent { hsla(0.33, 0.6, 0.42, 1.) } else { p.accent };
 
@@ -1953,14 +1959,14 @@ impl GitPanel {
                     .text_xs()
                     .text_color(p.text_secondary)
                     .whitespace_normal()
-                    .child("三者是纵深防御，不是三选一：.gitignore 管『看不见』；addv 管『加得快』；pre-commit 管『加错了也提交不上去』。任一层单独使用都会漏，三处必须使用同一份类型集。"),
+                    .child(t!("The three are layers of defence, not a choice: .gitignore makes files invisible; addv adds them quickly; pre-commit refuses a wrong extension even if it was added. Any one alone leaks; all three must use the same type set.")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .whitespace_normal()
-                    .child("下面每块可直接增删类型：改完立即写回文件，并留一份 .rf-bak 改前备份。pre-commit 未安装时，用仓库里的 myhooks/pre-commit 作为模板安装；~/.gitconfig 不存在时会新建 [alias] 段。"),
+                    .child(t!("Add or remove types in each block below: the file is written back immediately and a .rf-bak backup of the old text is kept. When pre-commit is not installed, the repository's myhooks/pre-commit is used as the template; a missing ~/.gitconfig gets a new [alias] section.")),
             );
         if let Some(note) = &self.rule_note {
             view = view.child(div().text_xs().text_color(p.accent).whitespace_normal().child(note.clone()));
@@ -1969,14 +1975,14 @@ impl GitPanel {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(btn(p, "一键生成 5 套平台别名…", "gp-rule-aliases", cx, |v, window, cx| {
+                .child(btn(p, t!("Generate all 5 platform alias sets…"), "gp-rule-aliases", cx, |v, window, cx| {
                     v.generate_all_aliases(window, cx);
                 }))
                 .child(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child("按预置类型集写入 addxilinx / addgaoyun / addjingwei / addother / adddoc（先预览差异再写）"),
+                        .child(t!("Write addxilinx / addgaoyun / addjingwei / addother / adddoc from the preset type sets (preview the diff first)")),
                 ),
         )
         .child(
@@ -1993,7 +1999,7 @@ impl GitPanel {
 
     fn render_backup(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let dirs = if self.backup_dirs.is_empty() {
-            "（未选择）".to_string()
+            t!("(not selected)").to_string()
         } else {
             self.backup_dirs
                 .iter()
@@ -2002,7 +2008,7 @@ impl GitPanel {
                 .join("；")
         };
         let archives = if self.backup_archives.is_empty() {
-            "（未选择）".to_string()
+            t!("(not selected)").to_string()
         } else {
             self.backup_archives
                 .iter()
@@ -2015,26 +2021,26 @@ impl GitPanel {
         let temp = self.backup_temp.clone();
         let card = self.backup_precheck.as_ref().map(|pc| {
             let mut lines = Vec::new();
-            lines.push(format!(
-                "1. 待上传文件 {} 个 / {}（{} 字节）",
+            lines.push(tf!(
+                "1. Files to upload: {} / {} ({} bytes)",
                 pc.files,
                 rf_gitops::human_bytes(pc.bytes),
                 pc.bytes
             ));
-            lines.push(format!(
-                "2. 白名单过滤：应上传 {} 个，被忽略 {} 个",
+            lines.push(tf!(
+                "2. Allowlist filter: {} to upload, {} ignored",
                 pc.upload, pc.ignored
             ));
             for (why, n) in &pc.ignored_top {
-                lines.push(format!("   · {why} → {n} 个文件"));
+                lines.push(tf!("   · {} → {} files", why, n));
             }
             if extracted.is_empty() {
-                lines.push("3. 压缩包：未选择压缩包（支持 zip / 7z / rar / tar / tar.gz）".to_string());
+                lines.push(t!("3. Archives: none selected (zip / 7z / rar / tar / tar.gz)").to_string());
             } else {
-                lines.push("3. 解压清单：".to_string());
+                lines.push(t!("3. Extracted archives:").to_string());
                 for a in &extracted {
-                    lines.push(format!(
-                        "   · {} 原 {} → 解压后 {}（{} 个文件，耗时 {} ms）",
+                    lines.push(tf!(
+                        "   · {} {} → {} extracted ({} files, {} ms)",
                         a.name,
                         rf_gitops::human_bytes(a.original),
                         rf_gitops::human_bytes(a.bytes),
@@ -2044,42 +2050,42 @@ impl GitPanel {
                 }
             }
             lines.push(if pc.big.is_empty() {
-                "4. 大文件：无 >50 MB 的单文件".to_string()
+                t!("4. Large files: none over 50 MB").to_string()
             } else {
-                format!(
-                    "4. 大文件：{} 个 >50 MB，请改用 Git LFS 或不入库",
+                tf!(
+                    "4. Large files: {} over 50 MB; use Git LFS or keep them out",
                     pc.big.len()
                 )
             });
             for (path, size) in pc.big.iter().take(10) {
                 lines.push(format!("   · {path}  {}", rf_gitops::human_bytes(*size)));
             }
-            lines.push(format!(
-                "5. 预计新增历史占用：{} ~ {}（按本仓库实测压缩比估算，非精确值）",
+            lines.push(tf!(
+                "5. Estimated new history: {} ~ {} (from this repository's measured compression ratio; an estimate)",
                 rf_gitops::human_bytes(pc.estimate.0),
                 rf_gitops::human_bytes(pc.estimate.1)
             ));
-            lines.push(format!(
-                "6. 目标 {} · 分支 {} · tag {} · 命令：",
+            lines.push(tf!(
+                "6. Target {} · branch {} · tag {} · commands:",
                 pc.target, pc.branch, pc.tag
             ));
-            lines.push(format!(
-                "   · 执行前先把源目录复制到 {}/（复制失败则不执行任何 git 命令）",
+            lines.push(tf!(
+                "   · Sources are copied to {}/ first (nothing runs if the copy fails)",
                 pc.target
             ));
             for c in &pc.commands {
                 lines.push(format!("   $ {c}"));
             }
             lines.push(match &temp {
-                Some(t) => format!(
-                    "7. 临时目录：{}（解压后占用 {}）——执行完成或再次预检时自动删除，日志保留",
+                Some(t) => tf!(
+                    "7. Temporary folder: {} ({} extracted) — deleted when the run ends or the next precheck starts; the log stays",
                     t.display(),
                     rf_gitops::human_bytes(temp_bytes)
                 ),
-                None => "7. 临时目录：未创建（未选择压缩包时不需要）".to_string(),
+                None => t!("7. Temporary folder: not created (not needed without archives)").to_string(),
             });
             if !pc.strong.is_empty() {
-                lines.push(format!("⚠ 强确认：{}", pc.strong.join("；")));
+                lines.push(tf!("⚠ Strong confirmation: {}", pc.strong.join("；")));
             }
             lines.join("\n")
         });
@@ -2087,30 +2093,30 @@ impl GitPanel {
         let tools = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "选择源目录…", "gp-bk-pick", cx, |v, _, cx| {
+            .child(btn(p, t!("Choose source folders…"), "gp-bk-pick", cx, |v, _, cx| {
                 v.pick_backup_dir(cx);
             }))
-            .child(btn(p, "选择压缩包…", "gp-bk-archive", cx, |v, _, cx| {
+            .child(btn(p, t!("Choose archives…"), "gp-bk-archive", cx, |v, _, cx| {
                 v.pick_backup_archive(cx);
             }))
-            .child(btn(p, "预检", "gp-bk-precheck", cx, |v, window, cx| {
+            .child(btn(p, t!("Precheck"), "gp-bk-precheck", cx, |v, window, cx| {
                 v.run_backup_precheck(window, cx);
             }))
-            .child(btn(p, "执行备份", "gp-bk-run", cx, |v, window, cx| {
+            .child(btn(p, t!("Run backup"), "gp-bk-run", cx, |v, window, cx| {
                 v.run_backup(window, cx);
             }));
 
         let tools2 = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "撤销上一次本地提交（保留暂存）", "gp-undo-commit", cx, |v, window, cx| {
+            .child(btn(p, t!("Undo the last local commit (keep it staged)"), "gp-undo-commit", cx, |v, window, cx| {
                 let plan = ops::plan_reset_soft();
                 v.run(plan, window, cx);
             }))
-            .child(btn(p, "导出备份日志…", "gp-bk-log-export", cx, |v, _, cx| {
+            .child(btn(p, t!("Export backup log…"), "gp-bk-log-export", cx, |v, _, cx| {
                 v.export_backup_log(cx);
             }))
-            .child(btn(p, "打开日志文件夹", "gp-bk-log-open", cx, |_, _, _| {
+            .child(btn(p, t!("Open log folder"), "gp-bk-log-open", cx, |_, _, _| {
                 if let Some(dir) = backup_log_path().parent() {
                     let _ = std::fs::create_dir_all(dir);
                     let _ = rf_win::shell::open(dir);
@@ -2120,24 +2126,24 @@ impl GitPanel {
         let tools3 = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "查看最近日志", "gp-bk-log-view", cx, |v, _, cx| {
+            .child(btn(p, t!("View recent log"), "gp-bk-log-view", cx, |v, _, cx| {
                 v.view_backup_log(false, cx);
             }))
-            .child(btn(p, "仅看失败", "gp-bk-log-fail", cx, |v, _, cx| {
+            .child(btn(p, t!("Failures only"), "gp-bk-log-fail", cx, |v, _, cx| {
                 v.view_backup_log(true, cx);
             }))
-            .child(btn(p, "立即清理临时目录", "gp-bk-clean", cx, |v, _, cx| {
+            .child(btn(p, t!("Clean the temporary folder now"), "gp-bk-clean", cx, |v, _, cx| {
                 v.cleanup_temp(cx);
             }))
-            .child(btn(p, "阈值…", "gp-bk-limits", cx, |v, window, cx| {
+            .child(btn(p, t!("Thresholds…"), "gp-bk-limits", cx, |v, window, cx| {
                 v.limits_dialog(window, cx);
             }))
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!(
-                        "当前阈值：单文件 >{} MB · 文件数 >{} · 总量 >{} MB",
+                    .child(tf!(
+                        "Current thresholds: single file >{} MB · files >{} · total >{} MB",
                         self.backup_limits.big_file / (1024 * 1024),
                         self.backup_limits.strong_files,
                         self.backup_limits.strong_bytes / (1024 * 1024)
@@ -2151,23 +2157,26 @@ impl GitPanel {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!("源目录：{dirs}")),
+                    .child(tf!("Source folders: {}", dirs)),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .whitespace_normal()
-                    .child(format!("压缩包：{archives}（zip / 7z / rar / tar / tar.gz；预检时解压到临时目录）")),
+                    .child(tf!(
+                        "Archives: {} (zip / 7z / rar / tar / tar.gz; extracted to a temporary folder at precheck)",
+                        archives
+                    )),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!(
-                        "目标子目录：{} · 提交信息『备份: <工程名> <日期>』 · tag『bak-YYYYMMDD-HHmm-<工程名>』",
+                    .child(tf!(
+                        "Target folder: {} · commit message \"backup: <project> <date>\" · tag \"bak-YYYYMMDD-HHmm-<project>\"",
                         if self.backup_target.is_empty() {
-                            "（未设定）".to_string()
+                            t!("(not set)").to_string()
                         } else {
                             self.backup_target.clone()
                         }
@@ -2201,16 +2210,16 @@ impl GitPanel {
                 .text_xs()
                 .text_color(p.text_secondary)
                 .whitespace_normal()
-                .child("预检会输出一张固定 7 项的确认卡片（文件数与字节、白名单过滤与 Top10 忽略原因、压缩包解压清单、大文件、预计历史区间、目标/分支/tag/命令、临时目录）。预检不修改仓库。触发强确认时会要求手输 UPLOAD。"),
+                .child(t!("The precheck shows a fixed 7-item card (file count and bytes, allowlist filter with the top 10 ignore reasons, extracted archives, large files, estimated history, target/branch/tag/commands, temporary folder). It does not change the repository. A strong confirmation asks you to type UPLOAD.")),
         };
         view.child(body)
     }
 
     fn render_cleanup(&mut self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let sim_text = self.purge_sim.as_ref().map(|s| {
-            format!(
-                "路径：{}\n涉及提交：{}\n唯一 blob：{} 个\n未压缩内容：{}（{} 字节）\n压缩后磁盘：{}（可回收量级）",
-                if s.path.is_empty() { "（整个仓库）" } else { &s.path },
+            tf!(
+                "Path: {}\nCommits touched: {}\nUnique blobs: {}\nUncompressed content: {} ({} bytes)\nOn disk after packing: {} (what can be reclaimed)",
+                if s.path.is_empty() { t!("(the whole repository)") } else { &s.path },
                 s.commits,
                 s.blobs,
                 rf_gitops::human_bytes(s.bytes),
@@ -2226,26 +2235,26 @@ impl GitPanel {
                 div()
                     .text_sm()
                     .text_color(p.text)
-                    .child("按历史占用彻底删除某些提交"),
+                    .child(t!("Delete commits by their history footprint")),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
                     .whitespace_normal()
-                    .child("Git 没有『删除某个目录的历史』的原生命令，只能重写全部历史（filter-repo / filter-branch），因此每个提交的哈希都会变。本页先模拟（不改仓库），确认后依次执行：bundle 全量备份 → 重写 → reflog 过期 → gc 回收。强推只给命令，不代执行。"),
+                    .child(t!("Git has no command that deletes one folder's history; all history is rewritten (filter-repo / filter-branch), so every commit hash changes. This page simulates first (no change), then runs: full bundle backup → rewrite → reflog expire → gc. The force push is only given as commands.")),
             )
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(btn(p, "选择路径…", "gp-purge-pick", cx, |v, _, cx| {
+                    .child(btn(p, t!("Choose a path…"), "gp-purge-pick", cx, |v, _, cx| {
                         v.pick_purge_path(cx);
                     }))
-                    .child(btn(p, "模拟（不改仓库）", "gp-purge-sim", cx, |v, window, cx| {
+                    .child(btn(p, t!("Simulate (no change)"), "gp-purge-sim", cx, |v, window, cx| {
                         v.simulate_purge(window, cx);
                     }))
-                    .child(btn(p, "执行清理…", "gp-purge-run", cx, |v, window, cx| {
+                    .child(btn(p, t!("Run cleanup…"), "gp-purge-run", cx, |v, window, cx| {
                         v.purge_dialog(window, cx);
                     }))
                     .child(
@@ -2258,7 +2267,7 @@ impl GitPanel {
                             .overflow_hidden()
                             .text_ellipsis()
                             .child(if self.purge_path.is_empty() {
-                                "（未选择路径）".to_string()
+                                t!("(no path chosen)").to_string()
                             } else {
                                 self.purge_path.clone()
                             }),
@@ -2276,7 +2285,7 @@ impl GitPanel {
                     .whitespace_normal()
                     .child(sim_text.unwrap_or_else(|| {
                         self.purge_note.clone().unwrap_or_else(|| {
-                            "先选择路径，再点『模拟』：会显示涉及多少提交、多少唯一 blob、能回收多少字节。".to_string()
+                            t!("Choose a path, then click \"Simulate\": it shows the commits touched, the unique blobs and the bytes that can be reclaimed.").to_string()
                         })
                     })),
             )
@@ -2295,13 +2304,13 @@ impl GitPanel {
                 div()
                     .text_sm()
                     .text_color(hsla(0., 0.8, 0.5, 1.))
-                    .child(format!("冲突：{} 个文件", files.len())),
+                    .child(tf!("Conflicts: {} files", files.len())),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child("逐块选 ours / theirs / both，保存后自动 git add；全部解决完再提交。"),
+                    .child(t!("Pick ours / theirs / both per block; saving stages the file; commit once every conflict is resolved.")),
             );
         for (i, f) in files.iter().enumerate().take(8) {
             let on = i == sel;
@@ -2391,52 +2400,52 @@ impl GitPanel {
                 div()
                     .text_xs()
                     .text_color(p.text_secondary)
-                    .child(format!("…还有 {} 块未列出", self.conflict_hunks.len() - 30)),
+                    .child(tf!("…{} more blocks are not listed", self.conflict_hunks.len() - 30)),
             );
         }
 
         let bar = h_flex()
             .gap_2()
             .items_center()
-            .child(btn(p, "保存并 git add", "gp-cf-save", cx, |v, window, cx| {
+            .child(btn(p, t!("Save and git add"), "gp-cf-save", cx, |v, window, cx| {
                 match v.write_conflict_file() {
                     Some(path) => {
-                        v.output = format!("已写入 {path} 的冲突解决结果，准备 git add");
+                        v.output = tf!("Wrote the resolved conflict to {}, staging it now", path);
                         let plan = ops::plan_add(std::slice::from_ref(&path));
                         v.run(plan, window, cx);
                     }
                     None => {
-                        v.output = "无法写入冲突文件（文件可能已被移动）".into();
+                        v.output = t!("Cannot write the conflicted file (it may have been moved)").into();
                         cx.notify();
                     }
                 }
             }))
-            .child(btn(p, "全部取 ours", "gp-cf-all-ours", cx, |v, _, cx| {
+            .child(btn(p, t!("Take ours everywhere"), "gp-cf-all-ours", cx, |v, _, cx| {
                 v.conflict_takes = vec![ops::Take::Ours; v.conflict_hunks.len()];
                 cx.notify();
             }))
-            .child(btn(p, "全部取 theirs", "gp-cf-all-theirs", cx, |v, _, cx| {
+            .child(btn(p, t!("Take theirs everywhere"), "gp-cf-all-theirs", cx, |v, _, cx| {
                 v.conflict_takes = vec![ops::Take::Theirs; v.conflict_hunks.len()];
                 cx.notify();
             }))
-            .child(btn(p, "整份取 ours（git checkout --ours）", "gp-cf-checkout-ours", cx, |v, window, cx| {
+            .child(btn(p, t!("Whole file as ours (git checkout --ours)"), "gp-cf-checkout-ours", cx, |v, window, cx| {
                 if let Some(path) = v.conflict_files.get(v.conflict_sel).cloned() {
-                    let plan = ops::Plan::new("整份取 ours", Danger::Normal)
-                        .affect(format!("{path} → 我方版本"))
+                    let plan = ops::Plan::new(t!("Whole file as ours"), Danger::Normal)
+                        .affect(tf!("{} → our version", path))
                         .cmd(ops::Cmd::new(
                             ["checkout", "--ours", "--", path.as_str()],
-                            "用我方版本覆盖工作区文件",
+                            t!("Overwrite the working file with our version"),
                         ));
                     v.run(plan, window, cx);
                 }
             }))
-            .child(btn(p, "整份取 theirs（git checkout --theirs）", "gp-cf-checkout-theirs", cx, |v, window, cx| {
+            .child(btn(p, t!("Whole file as theirs (git checkout --theirs)"), "gp-cf-checkout-theirs", cx, |v, window, cx| {
                 if let Some(path) = v.conflict_files.get(v.conflict_sel).cloned() {
-                    let plan = ops::Plan::new("整份取 theirs", Danger::Normal)
-                        .affect(format!("{path} → 对方版本"))
+                    let plan = ops::Plan::new(t!("Whole file as theirs"), Danger::Normal)
+                        .affect(tf!("{} → their version", path))
                         .cmd(ops::Cmd::new(
                             ["checkout", "--theirs", "--", path.as_str()],
-                            "用对方版本覆盖工作区文件",
+                            t!("Overwrite the working file with their version"),
                         ));
                     v.run(plan, window, cx);
                 }
@@ -2468,14 +2477,14 @@ impl GitPanel {
         let list = ops::stash_list(&git, &self.repo).unwrap_or_default();
         let count = list.len();
         let options: Vec<SharedString> = if list.is_empty() {
-            vec!["（没有储藏）".into()]
+            vec![t!("(no stashes)").into()]
         } else {
             list.iter().take(10).map(|s| s.as_str().into()).collect()
         };
         let selected = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let (sel, this) = (selected.clone(), cx.entity().downgrade());
 
-        let push = Button::new("储藏当前改动", Kind::Primary, {
+        let push = Button::new(t!("Stash the current changes"), Kind::Primary, {
             let this = this.clone();
             move |value, _, cx| {
                 let msg = value.unwrap_or_default().trim().to_string();
@@ -2489,12 +2498,12 @@ impl GitPanel {
                 Ok(())
             }
         });
-        let pop = Button::new("恢复所选储藏", Kind::Normal, {
+        let pop = Button::new(t!("Restore the selected stash"), Kind::Normal, {
             let this = this.clone();
             move |_, _, cx| {
                 let ix = sel.get();
                 if ix >= count {
-                    return Err("没有可恢复的储藏".into());
+                    return Err(t!("No stash to restore").into());
                 }
                 let plan = ops::plan_stash_pop(ix);
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
@@ -2502,13 +2511,14 @@ impl GitPanel {
             }
         });
         prompt::show_with(
-            "储藏（stash）",
-            Some(format!(
-                "现有 {count} 条储藏。\n命令：git stash push -m <说明> / git stash pop stash@{{N}}\n\n输入框填『储藏说明』（留空则用 WIP + 时间）；下面选一条用于恢复。"
+            t!("Stash"),
+            Some(tf!(
+                "{} stashes exist.\nCommands: git stash push -m <message> / git stash pop stash@{{N}}\n\nThe text field is the stash message (empty uses WIP + the time); pick one below to restore.",
+                count
             )),
-            Some((String::new(), "说明（可选）".into())),
+            Some((String::new(), t!("Message (optional)").into())),
             vec![prompt::Choice {
-                label: "选择要恢复的储藏".into(),
+                label: t!("Stash to restore").into(),
                 options,
                 selected,
             }],
@@ -2524,31 +2534,31 @@ impl GitPanel {
         let count = tags.len();
         let names: Vec<String> = tags.iter().take(20).map(|t| t.name.clone()).collect();
         let options: Vec<SharedString> = if names.is_empty() {
-            vec!["（没有 tag）".into()]
+            vec![t!("(no tags)").into()]
         } else {
             names.iter().map(|s| s.as_str().into()).collect()
         };
         let selected = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let (sel, this) = (selected.clone(), cx.entity().downgrade());
 
-        let create = Button::new("创建 tag（在 HEAD 上）", Kind::Primary, {
+        let create = Button::new(t!("Create a tag (on HEAD)"), Kind::Primary, {
             let this = this.clone();
             move |value, _, cx| {
                 let name = value.unwrap_or_default().trim().to_string();
                 if name.is_empty() {
-                    return Err("先输入 tag 名称（建议 bak-YYYYMMDD-HHmm-工程名）".into());
+                    return Err(t!("Enter a tag name first (e.g. bak-YYYYMMDD-HHmm-project)").into());
                 }
                 let plan = ops::plan_tag_create(&name, "");
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
                 Ok(())
             }
         });
-        let push = Button::new("推送所选 tag", Kind::Normal, {
+        let push = Button::new(t!("Push the selected tag"), Kind::Normal, {
             let this = this.clone();
             let names = names.clone();
             move |_, _, cx| {
                 let Some(name) = names.get(sel.get()).cloned() else {
-                    return Err("没有可推送的 tag".into());
+                    return Err(t!("No tag to push").into());
                 };
                 let plan = ops::plan_tag_push(&name);
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
@@ -2556,13 +2566,14 @@ impl GitPanel {
             }
         });
         prompt::show_with(
-            "标签（tag）",
-            Some(format!(
-                "现有 {count} 个 tag（下面列出最近 20 个）。\n命令：git tag <名称> / git push origin <tag>\n\n输入框填新 tag 名称，用于创建。"
+            t!("Tags"),
+            Some(tf!(
+                "{} tags exist (the 20 newest are listed below).\nCommands: git tag <name> / git push origin <tag>\n\nThe text field is the name of the tag to create.",
+                count
             )),
-            Some((String::new(), "新 tag 名称，例如 bak-20261216-1530-PRJ".into())),
+            Some((String::new(), t!("New tag name, e.g. bak-20261216-1530-PRJ").into())),
             vec![prompt::Choice {
-                label: "已有 tag".into(),
+                label: t!("Existing tags").into(),
                 options,
                 selected,
             }],
@@ -2581,7 +2592,7 @@ impl GitPanel {
             .map(|b| b.name.clone())
             .collect();
         let options: Vec<SharedString> = if names.is_empty() {
-            vec!["（没有其它本地分支）".into()]
+            vec![t!("(no other local branches)").into()]
         } else {
             names.iter().take(20).map(|s| s.as_str().into()).collect()
         };
@@ -2590,11 +2601,11 @@ impl GitPanel {
         let (sel, msel, this) = (selected.clone(), mode.clone(), cx.entity().downgrade());
         let names2 = names.clone();
 
-        let go = Button::new("合并到当前分支", Kind::Primary, {
+        let go = Button::new(t!("Merge into the current branch"), Kind::Primary, {
             let this = this.clone();
             move |_, _, cx| {
                 let Some(name) = names2.get(sel.get()).cloned() else {
-                    return Err("先选一个源分支".into());
+                    return Err(t!("Choose a source branch first").into());
                 };
                 let plan = ops::plan_merge(&name, msel.get() == 0);
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
@@ -2602,23 +2613,23 @@ impl GitPanel {
             }
         });
         prompt::show_with(
-            "合并分支",
-            Some(format!(
-                "当前分支：{}。只合并到当前分支，不切换。\n命令：git merge --no-edit [--ff-only] <分支>\n\n有冲突时不会自动提交，冲突会出现在状态页的『冲突』区，逐块选 ours/theirs/both 后 add + 提交。",
-                if self.branch.is_empty() { "（无）" } else { &self.branch }
+            t!("Merge branch"),
+            Some(tf!(
+                "Current branch: {}. It merges into this branch and does not switch.\nCommand: git merge --no-edit [--ff-only] <branch>\n\nA conflict is not committed: it appears in the Conflicts area of the Status page, where ours/theirs/both are chosen per block, then add + commit.",
+                if self.branch.is_empty() { t!("(none)") } else { &self.branch }
             )),
             None,
             vec![
                 prompt::Choice {
-                    label: "源分支".into(),
+                    label: t!("Source branch").into(),
                     options,
                     selected,
                 },
                 prompt::Choice {
-                    label: "合并方式".into(),
+                    label: t!("Merge type").into(),
                     options: vec![
-                        "仅快进（更安全）".into(),
-                        "普通合并（无冲突自动完成）".into(),
+                        t!("Fast-forward only (safer)").into(),
+                        t!("Normal merge (finishes when there is no conflict)").into(),
                     ],
                     selected: mode,
                 },
@@ -2654,23 +2665,23 @@ impl GitPanel {
         let hint = match &hook {
             Some(h) if h.installed && h.parsed => {
                 if h.rejected.is_empty() {
-                    format!(
-                        "钩子预检：pre-commit 已安装（允许 {} 类），暂存区 {} 个文件都会被放行。",
+                    tf!(
+                        "Hook precheck: pre-commit is installed ({} types allowed); all {} staged files pass.",
                         h.allowed.len(),
                         h.staged.len()
                     )
                 } else {
-                    format!(
-                        "钩子预检：pre-commit 将拒绝 {} 个文件：{}",
+                    tf!(
+                        "Hook precheck: pre-commit will reject {} files: {}",
                         h.rejected.len(),
                         h.rejected.iter().take(5).cloned().collect::<Vec<_>>().join("、")
                     )
                 }
             }
             Some(h) if h.installed => {
-                "钩子预检：pre-commit 已安装，但没能解析出 allowed_extensions，无法静态预判。".to_string()
+                t!("Hook precheck: pre-commit is installed but its allowed_extensions could not be read, so this cannot be predicted.").to_string()
             }
-            _ => "钩子预检：本仓库没有安装 pre-commit，提交不会被扩展名拦截。".to_string(),
+            _ => t!("Hook precheck: this repository has no pre-commit, so extensions are not checked.").to_string(),
         };
 
         // 加入方式：默认「当前文件夹全部改动」，可切换 addv 或某个平台类型集。
@@ -2679,22 +2690,22 @@ impl GitPanel {
         let row2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let addv = modes.first().cloned();
         let platforms: Vec<ops::AddMode> = modes.iter().skip(1).cloned().collect();
-        let mut platform_options: Vec<SharedString> = vec!["不切换".into()];
+        let mut platform_options: Vec<SharedString> = vec![t!("Do not switch").into()];
         for m in &platforms {
             platform_options.push(mode_short(&m.name).into());
         }
-        let preview = "将执行（按所选组合）：\n· 当前文件夹全部改动：git add -- .\n· 勾选的文件：git add -- <勾选路径>\n· addv：git add -- \"*.v\" \"*.sv\" …（全部类型集）\n· 平台类型集：git add -- 该集合的 *.扩展名\n然后：git commit -m \"<提交说明>\"\n\n勾选框只对『勾选的文件』生效（默认全选，最多列出 60 个）；选了平台类型集时以它为准。";
+        let preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- .\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- \"*.v\" \"*.sv\" … (all type sets)\n· Platform type set: git add -- the set's *.extensions\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
         let (s1, s2) = (row1.clone(), row2.clone());
         let platforms2 = platforms.clone();
         let addv2 = addv.clone();
 
         let this = cx.entity().downgrade();
-        let run = Button::new("提交", Kind::Primary, {
+        let run = Button::new(t!("Commit"), Kind::Primary, {
             let this = this.clone();
             move |value, window, cx| {
                 let msg = value.unwrap_or_default().trim().to_string();
                 if msg.is_empty() {
-                    return Err("提交说明不能为空（模板：范围: 动作 + 结果）".into());
+                    return Err(t!("The commit message cannot be empty (template: scope: action + result)").into());
                 }
                 let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
                     Some(m) => ops::AddSpec::Types(m.types.clone()),
@@ -2720,12 +2731,12 @@ impl GitPanel {
                 Ok(())
             }
         });
-        let no_verify = Button::new("--no-verify 提交", Kind::Normal, {
+        let no_verify = Button::new(t!("Commit with --no-verify"), Kind::Normal, {
             let this = this.clone();
             move |value, window, cx| {
                 let msg = value.unwrap_or_default().trim().to_string();
                 if msg.is_empty() {
-                    return Err("跳过钩子必须在提交说明里写明原因".into());
+                    return Err(t!("A skipped hook must be explained in the commit message").into());
                 }
                 let msg = format!("{msg}\n\n(no-verify: 已确认跳过 pre-commit)");
                 let plan = ops::plan_commit_with(&ops::AddSpec::All, &msg, true);
@@ -2736,22 +2747,23 @@ impl GitPanel {
         });
 
         prompt::show_with_checks(
-            format!("提交更改 · {} 个文件", files.len()),
-            Some(format!(
-                "{hint}\n\n{preview}\n\n勾选框只对『勾选的文件』这一方式生效（默认全选，最多列出 60 个）。"
+            tf!("Commit changes · {} files", files.len()),
+            Some(tf!(
+                "{}\n\n{}\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed).",
+                hint, preview
             )),
             vec![
                 prompt::Choice {
-                    label: "加入方式".into(),
+                    label: t!("What to stage").into(),
                     options: vec![
-                        "当前文件夹全部改动".into(),
-                        "勾选的文件".into(),
-                        "addv（全部类型集）".into(),
+                        t!("Every change in this folder").into(),
+                        t!("The ticked files").into(),
+                        t!("addv (all type sets)").into(),
                     ],
                     selected: row1,
                 },
                 prompt::Choice {
-                    label: "平台类型集".into(),
+                    label: t!("Platform type set").into(),
                     options: platform_options,
                     selected: row2,
                 },
@@ -2770,7 +2782,7 @@ impl GitPanel {
         rf_win::sta::run(move |owner| {
             let _ = tx.send(rf_win::dialogs::pick(
                 owner,
-                "选择要备份的工程目录",
+                t!("Choose the project folder to back up"),
                 rf_win::dialogs::Pick::Folder,
             ));
         });
@@ -2785,7 +2797,7 @@ impl GitPanel {
                         .unwrap_or_default();
                 }
                 v.backup_precheck = None;
-                v.backup_note = Some(format!("已选择：{}", dir.display()));
+                v.backup_note = Some(tf!("Selected: {}", dir.display()));
                 cx.notify();
             });
         })
@@ -2799,7 +2811,7 @@ impl GitPanel {
         rf_win::sta::run(move |owner| {
             let _ = tx.send(rf_win::dialogs::pick(
                 owner,
-                "选择要上传的压缩包",
+                t!("Choose the archive to upload"),
                 rf_win::dialogs::Pick::File {
                     filters: &[
                         ("压缩包", "*.zip;*.7z;*.rar;*.tar;*.tar.gz;*.tgz;*.gz"),
@@ -2821,8 +2833,8 @@ impl GitPanel {
                         .unwrap_or_default();
                 }
                 v.backup_precheck = None;
-                v.backup_note = Some(format!(
-                    "已选择压缩包：{}（预检时会解压到临时目录）",
+                v.backup_note = Some(tf!(
+                    "Archive selected: {} (extracted to a temporary folder at precheck)",
                     file.display()
                 ));
                 cx.notify();
@@ -2835,7 +2847,7 @@ impl GitPanel {
     fn export_backup_log(&mut self, cx: &mut Context<Self>) {
         let src = backup_log_path();
         if !src.exists() {
-            self.output = "还没有备份日志：先做一次预检或执行一次备份".into();
+            self.output = t!("No backup log yet: run a precheck or a backup first").into();
             cx.notify();
             return;
         }
@@ -2843,7 +2855,7 @@ impl GitPanel {
         rf_win::sta::run(move |owner| {
             let _ = tx.send(rf_win::dialogs::pick(
                 owner,
-                "导出备份日志",
+                t!("Export backup log"),
                 rf_win::dialogs::Pick::Save {
                     filters: &[("JSONL 日志", "*.jsonl"), ("所有文件", "*.*")],
                     default_name: "backup-log.jsonl",
@@ -2856,7 +2868,7 @@ impl GitPanel {
             let r = std::fs::copy(&src, &dest).map_err(|e| format!("{e}"));
             let _ = this.update(cx, |v, cx| {
                 v.output = match r {
-                    Ok(_) => format!("备份日志已导出：{}（{} 字节）", dest.display(), std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
+                    Ok(_) => tf!("Backup log exported: {} ({} bytes)", dest.display(), std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0)),
                     Err(e) => format!("导出失败：{e}"),
                 };
                 cx.notify();
@@ -2873,14 +2885,14 @@ impl GitPanel {
                 std::thread::spawn(move || {
                     let _ = std::fs::remove_dir_all(dir2);
                 });
-                self.backup_note = Some(format!("已删除临时目录：{}", dir.display()));
+                self.backup_note = Some(tf!("Temporary folder deleted: {}", dir.display()));
                 append_backup_log(&format!(
                     "{{\"ts\":\"{}\",\"event\":\"cleanup\",\"dir\":\"{}\"}}",
                     stamp_now(),
                     json_escape(&dir.display().to_string())
                 ));
             }
-            None => self.backup_note = Some("当前没有临时目录".into()),
+            None => self.backup_note = Some(t!("There is no temporary folder now").into()),
         }
         cx.notify();
     }
@@ -2890,8 +2902,8 @@ impl GitPanel {
         let path = backup_log_path();
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         if text.trim().is_empty() {
-            self.output_title = "备份日志".into();
-            self.output = format!("日志为空：{}", path.display());
+            self.output_title = t!("Backup log").into();
+            self.output = tf!("The log is empty: {}", path.display());
             cx.notify();
             return;
         }
@@ -2901,12 +2913,12 @@ impl GitPanel {
             .collect();
         let tail: Vec<&str> = lines.iter().rev().take(60).rev().copied().collect();
         self.output_title = if failures_only {
-            "备份日志 · 仅失败".into()
+            t!("Backup log · failures only").into()
         } else {
-            "备份日志 · 最近 60 条".into()
+            t!("Backup log · last 60 entries").into()
         };
-        self.output = format!(
-            "{}\n（共 {} 条记录，路径 {}）",
+        self.output = tf!(
+            "{}\n({} records in total, path {})",
             tail.join("\n"),
             lines.len(),
             path.display()
@@ -2923,18 +2935,18 @@ impl GitPanel {
             self.backup_limits.strong_bytes / (1024 * 1024)
         );
         let this = cx.entity().downgrade();
-        let go = Button::new("保存阈值", Kind::Primary, move |value, _, cx| {
+        let go = Button::new(t!("Save thresholds"), Kind::Primary, move |value, _, cx| {
             let raw = value.unwrap_or_default();
             let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
             if parts.len() != 3 {
-                return Err("格式：大文件MB,强确认文件数,强确认总量MB（例如 50,2000,500）".into());
+                return Err(t!("Format: large file MB,strong-confirm files,strong-confirm total MB (e.g. 50,2000,500)").into());
             }
-            let parse = |s: &str| s.parse::<u64>().map_err(|_| format!("不是数字：{s}"));
+            let parse = |s: &str| s.parse::<u64>().map_err(|_| tf!("Not a number: {}", s));
             let big = parse(parts[0])?;
             let files = parse(parts[1])?;
             let total = parse(parts[2])?;
             if big == 0 || files == 0 || total == 0 {
-                return Err("三个阈值都必须大于 0".into());
+                return Err(t!("All three thresholds must be greater than 0").into());
             }
             let limits = ops::Limits {
                 big_file: big * 1024 * 1024,
@@ -2944,16 +2956,17 @@ impl GitPanel {
             save_limits(&limits);
             let _ = this.update(cx, |v, cx| {
                 v.backup_limits = limits;
-                v.backup_note = Some(format!(
-                    "阈值已保存：单文件 >{big} MB · 文件数 >{files} · 总量 >{total} MB 触发强确认"
+                v.backup_note = Some(tf!(
+                    "Thresholds saved: a single file >{} MB · files >{} · total >{} MB asks for a strong confirmation",
+                    big, files, total
                 ));
                 cx.notify();
             });
             Ok(())
         });
         prompt::show(
-            "预检阈值",
-            Some("触发强确认（需手输 UPLOAD）的条件；按顺序输入三个数，逗号分隔。".to_string()),
+            t!("Precheck thresholds"),
+            Some(t!("When a strong confirmation (typing UPLOAD) is required; enter three numbers in order, comma separated.").to_string()),
             Some((current, "50,2000,500".to_string())),
             vec![go, Button::cancel()],
             window,
@@ -2968,7 +2981,7 @@ impl GitPanel {
         rf_win::sta::run(move |owner| {
             let _ = tx.send(rf_win::dialogs::pick(
                 owner,
-                "选择要从全部历史中删除的目录",
+                t!("Choose the folder to remove from all history"),
                 rf_win::dialogs::Pick::Folder,
             ));
         });
@@ -2990,7 +3003,7 @@ impl GitPanel {
 
     fn run_backup_precheck(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.backup_dirs.is_empty() && self.backup_archives.is_empty() {
-            self.backup_note = Some("先选择源目录或压缩包".into());
+            self.backup_note = Some(t!("Choose source folders or archives first").into());
             cx.notify();
             return;
         }
@@ -3015,9 +3028,9 @@ impl GitPanel {
         };
         let tag = format!("bak-{}-{}", stamp_now(), target);
         self.backup_note = Some(if archives.is_empty() {
-            "预检中…".to_string()
+            t!("Prechecking…").to_string()
         } else {
-            "预检中…（先把压缩包解压到临时目录）".to_string()
+            t!("Prechecking… (extracting the archives to a temporary folder first)").to_string()
         });
         cx.notify();
 
@@ -3049,7 +3062,7 @@ impl GitPanel {
                     stamp_now()
                 ));
                 if let Err(e) = std::fs::create_dir_all(&root) {
-                    let _ = tx.unbounded_send(Err(format!("创建临时目录失败：{e}")));
+                    let _ = tx.unbounded_send(Err(tf!("Cannot create the temporary folder: {}", e)));
                     return;
                 }
                 for a in &archives {
@@ -3061,9 +3074,10 @@ impl GitPanel {
                     let started = std::time::Instant::now();
                     let r = rf_archive::extract(a, &dest, &mut |_| {}, &|| false);
                     if let Err(e) = r {
-                        let _ = tx.unbounded_send(Err(format!(
-                            "解压 {} 失败：{e:#}",
-                            a.display()
+                        let _ = tx.unbounded_send(Err(tf!(
+                            "Cannot extract {}: {}",
+                            a.display(),
+                            format!("{e:#}")
                         )));
                         return;
                     }
@@ -3106,13 +3120,13 @@ impl GitPanel {
                                 pc.ignored,
                                 infos.len()
                             ));
-                            v.backup_note = Some(format!(
-                                "预检完成：tag 将是 {}{}",
+                            v.backup_note = Some(tf!(
+                                "Precheck done: the tag will be {}{}",
                                 pc.tag,
                                 if infos.is_empty() {
                                     String::new()
                                 } else {
-                                    format!("；已解压 {} 个压缩包", infos.len())
+                                    tf!("; {} archives extracted", infos.len())
                                 }
                             ));
                             v.backup_precheck = Some(pc);
@@ -3120,7 +3134,7 @@ impl GitPanel {
                             v.backup_temp = temp;
                             v.backup_sources = sources;
                         }
-                        Err(e) => v.backup_note = Some(format!("预检失败：{e}")),
+                        Err(e) => v.backup_note = Some(tf!("Precheck failed: {}", e)),
                     }
                     cx.notify();
                 });
@@ -3130,7 +3144,7 @@ impl GitPanel {
 
     fn run_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pc) = self.backup_precheck.clone() else {
-            self.backup_note = Some("先做预检".into());
+            self.backup_note = Some(t!("Run a precheck first").into());
             cx.notify();
             return;
         };
@@ -3146,10 +3160,10 @@ impl GitPanel {
             return;
         }
         let this = cx.entity().downgrade();
-        let warn = pc.strong.join("；");
-        let go = Button::new("继续（需在上框输入 UPLOAD）", Kind::Danger, move |value, window, cx| {
+        let warn = pc.strong.join("; ");
+        let go = Button::new(t!("Continue (type UPLOAD above)"), Kind::Danger, move |value, window, cx| {
             if value.unwrap_or_default().trim() != "UPLOAD" {
-                return Err("请输入大写 UPLOAD 才能继续".into());
+                return Err(t!("Type UPLOAD in capitals to continue").into());
             }
             let plan = plan.clone();
             let _ = window;
@@ -3157,9 +3171,10 @@ impl GitPanel {
             Ok(())
         });
         prompt::show(
-            "强确认",
-            Some(format!(
-                "触发条件：{warn}\n\n这会一次上传 {} 个文件、{}，且写入历史后不可撤回。\n确认请在上框输入 UPLOAD。",
+            t!("Strong confirmation"),
+            Some(tf!(
+                "Triggered by: {}\n\nThis uploads {} files ({} at once) and cannot be undone once it is in the history.\nType UPLOAD above to confirm.",
+                warn,
                 pc.files,
                 rf_gitops::human_bytes(pc.bytes)
             )),
@@ -3172,7 +3187,7 @@ impl GitPanel {
 
     fn simulate_purge(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.purge_path.is_empty() {
-            self.purge_note = Some("先选择路径".into());
+            self.purge_note = Some(t!("Choose a path first").into());
             cx.notify();
             return;
         }
@@ -3192,7 +3207,7 @@ impl GitPanel {
                             v.purge_note = None;
                             v.purge_sim = Some(s);
                         }
-                        Err(e) => v.purge_note = Some(format!("模拟失败：{e}")),
+                        Err(e) => v.purge_note = Some(tf!("Simulation failed: {}", e)),
                     }
                     cx.notify();
                 });
@@ -3202,7 +3217,7 @@ impl GitPanel {
 
     fn purge_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.purge_path.is_empty() {
-            self.purge_note = Some("先选择要清理的路径".into());
+            self.purge_note = Some(t!("Choose the path to clean first").into());
             cx.notify();
             return;
         }
@@ -3213,9 +3228,9 @@ impl GitPanel {
         let guide = ops::purge_push_guide().join("\n");
         let commands = plan.commands_text();
         let this = cx.entity().downgrade();
-        let go = Button::new("我已了解风险，执行（需输入 DELETE）", Kind::Danger, move |value, window, cx| {
+        let go = Button::new(t!("I understand the risk, run it (type DELETE)"), Kind::Danger, move |value, window, cx| {
             if value.unwrap_or_default().trim() != "DELETE" {
-                return Err("请输入大写 DELETE 才能继续".into());
+                return Err(t!("Type DELETE in capitals to continue").into());
             }
             let plan = plan.clone();
             let _ = window;
@@ -3223,9 +3238,10 @@ impl GitPanel {
             Ok(())
         });
         prompt::show(
-            "从全部历史中删除（会改写所有提交哈希）",
-            Some(format!(
-                "将要执行的命令：\n{commands}\n\n执行后，所有同事的旧 clone 都需要重新获取。\n强推需要你自己执行（本工具不代执行）：\n{guide}\n\n确认请在上框输入 DELETE。"
+            t!("Remove from all history (rewrites every commit hash)"),
+            Some(tf!(
+                "Commands:\n{}\n\nEvery colleague's old clone must be fetched again.\nRun the force push yourself (this tool does not):\n{}\n\nType DELETE above to confirm.",
+                commands, guide
             )),
             Some((String::new(), "DELETE".into())),
             vec![go, Button::cancel()],
@@ -3239,11 +3255,11 @@ impl GitPanel {
 fn mode_short(alias: &str) -> &'static str {
     match alias {
         "addxilinx" => "Xilinx",
-        "addgaoyun" => "高云",
-        "addjingwei" => "京微",
-        "addother" => "其它",
-        "adddoc" => "文档",
-        _ => "其它",
+        "addgaoyun" => t!("Gowin"),
+        "addjingwei" => t!("Jingwei"),
+        "addother" => t!("Other"),
+        "adddoc" => t!("Docs"),
+        _ => t!("Other"),
     }
 }
 
@@ -3262,22 +3278,22 @@ fn kind_color(p: &Palette, kind: EntryKind) -> Hsla {
 fn folder_note(c: &Counts) -> String {
     let mut parts = Vec::new();
     if c.uncommitted() > 0 {
-        parts.push(format!("{} 个未入库", c.uncommitted()));
+        parts.push(tf!("{} not in the repository", c.uncommitted()));
     }
     if c.modified > 0 {
-        parts.push(format!("{} 个已修改", c.modified));
+        parts.push(tf!("{} modified", c.modified));
     }
     if c.staged > 0 {
-        parts.push(format!("{} 个已暂存", c.staged));
+        parts.push(tf!("{} staged", c.staged));
     }
     if c.deleted > 0 {
-        parts.push(format!("{} 个已删除", c.deleted));
+        parts.push(tf!("{} deleted", c.deleted));
     }
     if c.renamed > 0 {
-        parts.push(format!("{} 个重命名", c.renamed));
+        parts.push(tf!("{} renamed", c.renamed));
     }
     if c.conflicted > 0 {
-        parts.push(format!("{} 个冲突", c.conflicted));
+        parts.push(tf!("{} conflicted", c.conflicted));
     }
     parts.join(" · ")
 }
@@ -3307,7 +3323,7 @@ fn diff_summary(old: &str, new: &str) -> String {
         }
     }
     if out.is_empty() {
-        return "（无行级变化）".to_string();
+        return t!("(no line changes)").to_string();
     }
     if out.len() > 16 {
         out.truncate(16);
@@ -3486,7 +3502,7 @@ impl Render for GitPanelWindow {
                             .items_center()
                             .text_xs()
                             .text_color(p.text)
-                            .child("Git 操作面板"),
+                            .child(t!("Git operations panel")),
                     ),
             )
             .child(div().flex_1().min_h_0().child(self.view.clone()))
@@ -3503,7 +3519,7 @@ pub fn open(repo: PathBuf, cx: &mut App) {
         ..gpui_kit::component::TitleBar::window_options()
     };
     match cx.open_window(options, move |window, cx| {
-        window.set_window_title("Git 操作面板");
+        window.set_window_title(t!("Git operations panel"));
         let repo = repo.clone();
         let view = cx.new(move |cx| GitPanel::new(repo, cx));
         cx.new(|_| GitPanelWindow { view })

@@ -350,11 +350,36 @@ pub fn t(tr: &'static str) -> &'static str {
     }
 }
 
+/// Fills a translated template: every `{}` is replaced, in order, by the next argument.
+///
+/// `format!` needs a literal template and a translated one is only known at run time, so a
+/// text with values in it goes through this (and [`tf!`]) instead.
+pub fn tf(key: &'static str, args: &[String]) -> String {
+    let template = t(key);
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    for arg in args {
+        match rest.find("{}") {
+            Some(i) => {
+                out.push_str(&rest[..i]);
+                out.push_str(arg);
+                rest = &rest[i + 2..];
+            }
+            // More values than placeholders: keep the value instead of dropping it.
+            None => {
+                out.push(' ');
+                out.push_str(arg);
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// [`t`] for a tooltip with its key at the end ("Geri al  (Ctrl+Z)"): a language that has no entry for the whole text gets the
 /// words translated on their own and the key as it is, instead of the Turkish text (issue 415: Undo and Redo's buttons said
 /// "Geri al" in Polish).
-pub fn t_tip(tr: &'static str) -> String {
-    if is_tr() {
+pub fn t_tip(tr: &'static str) -> String {    if is_tr() {
         return tr.to_string();
     }
     if let Some(s) = lookup(tr) {
@@ -452,6 +477,14 @@ macro_rules! t {
     };
 }
 
+/// [`tf`]: a translated template with its values filled in, in place of `format!`.
+#[macro_export]
+macro_rules! tf {
+    ($s:literal $(, $arg:expr)* $(,)?) => {
+        $crate::i18n::tf($s, &[$(format!("{}", $arg)),*])
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +545,15 @@ mod tests {
         assert_eq!(items(3), "3 items");
         assert_eq!(items_selected(2), "2 items selected");
         assert_eq!(pct(53.), "53%");
+        // The Git panel's texts: a Chinese key, English from EN, values filled by tf.
+        assert_eq!(t("状态"), "Status");
+        assert_eq!(
+            tf(
+                "已复制 {} 个源目录到 {}/（复制完成，开始执行 git 命令）",
+                &["2".to_string(), "bak".to_string()]
+            ),
+            "Copied 2 source folders to bak/ (copy done, running the git commands)"
+        );
         assert_eq!(td("Klasör bulunamadı: C:/x"), "Folder not found: C:/x");
         // a text with a system code after it is translated around its number
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listing error (code 87)");
@@ -568,6 +610,16 @@ mod tests {
                 "{n} 小时前"
             );
             assert_eq!(relative_words(rf_core::format::Relative::Day), "{n} 天前");
+            // 面板的中文键在中文界面里原样显示
+            assert_eq!(t("状态"), "状态");
+            // 英文键的那批（英文就是键），中文来自 zh-Hans 表
+            assert_eq!(t("Workspace diff · {}"), "工作区差异 · {}");
+            assert_eq!(tf("Scan failed: {}", &["x".to_string()]), "扫描失败：x");
+            // 换行 + 引号一起的模板键也要对上（哈希按运行时的字符串算）
+            assert_eq!(
+                t("{}\n\n{}\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed)."),
+                "{}\n\n{}\n\n勾选框只对『勾选的文件』这一方式生效（默认全选，最多列出 60 个）。"
+            );
         }
         set(Lang::Tr);
         assert_eq!(td("Listeleme hatası (kod 87)"), "Listeleme hatası (kod 87)", "Turkish is the text itself");
