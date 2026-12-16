@@ -1,0 +1,136 @@
+# rustyfiles-cnb：FPGA 组 Git 操作面板扩展
+
+本仓库是 [gelenmedya/rustyfiles](https://github.com/gelenmedya/rustyfiles) 的 fork，在上游文件管理器之上加了一个独立的 **Git 操作面板** 和一个 **仓库体积窗口**，面向 CNB / FPGA 工程仓库的日常提交、备份与历史清理。
+
+工作分支：`feat/cnb-git-panel`。
+
+---
+
+## 一、相比上游新增的功能
+
+### 1. 新的 `rf-gitops` crate（与界面无关的 Git 逻辑）
+
+`crates/rf-gitops` 不依赖 GPUI，可在测试里直接跑真实 Git 仓库：
+
+- `status`：`git status --porcelain` 解析，区分已暂存/已修改/已删除/重命名/冲突/未跟踪/已忽略。
+- `rules`：`.gitignore`、`pre-commit`、`~/.gitconfig` 三处类型集的解析、审计与写回（写回只改类型行，其余内容不动）。
+- `size`：快照体积（`ls-tree -r -l`）、历史占用（`rev-list --objects --all` + `cat-file`，未压缩与压缩后两列）、目录体积缓存、现有文件/历史残留文件清单。
+- `ops`：所有写操作都先生成 `Plan`（完整命令 + 影响范围 + 危险级别），确认后才执行；失败停步并给出人话建议。覆盖 add/commit/stash/tag/merge/冲突取边/重置提交/备份预检与执行/历史重写。
+
+### 2. Git 操作面板（入口：状态栏 `↓ / ↑` 同步菜单 →「Git 操作面板…」）
+
+| 页签 | 新增能力 |
+| --- | --- |
+| 状态 | 目录聚合列表、筛选、勾选；加入/移出暂存、白名单批量 add、放弃、提交（可切换当前文件夹全部 / 勾选文件 / addv / 平台类型集，支持 `--no-verify`）；储藏、标签、合并对话框；冲突逐块选 ours / theirs / both，或整份取一侧，保存后自动 `git add` |
+| 历史残留 | 两个按文件大小排序的列表：**现有文件**（HEAD 里被跟踪）与 **已删除文件**（历史有、HEAD 已没有，显示最大版本、版本数、压缩后磁盘占用）；勾选后从全部历史删除 |
+| 体积 | 独立窗口：快照 / 历史未压缩 / 压缩后三列，带进度、取消、缓存，可与 `git count-objects -v` 对账 |
+| 规则 | 三份类型集直接增删，改完立即写回并留 `.rf-bak`；审计不一致提示；一键生成 5 套平台别名（addxilinx / addgaoyun / addjingwei / addother / adddoc）；用记事本打开规则文件 |
+| 备份上传 | 选源目录或压缩包 → 7 项预检卡片 → 执行：**先把源目录复制到 `仓库/<目标>/<源名>/`**，再 `add → commit → tag -a → push 分支 → push tag`；失败停步；超阈值要求手输 `UPLOAD`；阈值可改；JSONL 备份日志、导出、仅看失败；「撤销上一次本地提交（保留暂存）」 |
+| 历史清理 | 按路径模拟可回收量，再执行 bundle 备份 → filter-repo / filter-branch → reflog expire → gc（强推只给命令，不代执行） |
+
+原「历史与差异」页由「历史残留」取代；单个文件的差异仍在「状态」页右侧查看。
+
+### 3. 界面文案 i18n
+
+面板与体积窗口的文案全部走 `t!()` / `tf!()`，不再直接写死中文：
+
+- `tf!()`：翻译后的模板在运行时按顺序填充 `{}`（`format!` 只接受字面量模板）。
+- 英文键 235 条：英文在 `i18n_en.rs`，中文在 `locales/zh-Hans.json`。
+- 英文键 38 条（带换行/引号的模板）：中文同样在 `zh-Hans.json`。
+
+### 4. 测试
+
+- `crates/rf-gitops`：24 个单元测试 + 16 个集成测试，覆盖合并冲突、stash 往返、tag、体积缓存、白名单否定规则、备份预检、**备份全链路（复制 → 提交 → tag → 推送）**、**非快进推送失败停步与撤销提交**、历史残留分类、多路径清理计划。
+- `crates/rf-app`：i18n 取词与哈希断言；全量 1738 个测试通过。
+
+---
+
+## 二、在新环境搭建开发环境
+
+### 1. 系统依赖（Windows 10/11 x64）
+
+- **Git 2.x**：在 `PATH` 里，`git --version` 可用。
+- **Rust stable**（rustup，MSVC toolchain）：
+  ```powershell
+  rustup default stable-x86_64-pc-windows-msvc
+  ```
+- **Visual Studio Build Tools**：勾选「使用 C++ 的桌面开发」（MSVC 链接器 + Windows SDK）。
+- 无需 Node / Python；C 运行库已通过 `.cargo/config.toml` 的 `+crt-static` 静态链接，目标机器不需要装 VC++ Redistributable。
+
+### 2. 获取代码
+
+```powershell
+git clone <你的 fork 地址> rustyfiles-cnb
+cd rustyfiles-cnb
+git switch feat/cnb-git-panel
+```
+
+### 3. 构建
+
+```powershell
+# 调试版（开发用）
+cargo build -p rf-app --bin rustyfiles
+
+# 发布版（给同事试用）
+cargo build --release -p rf-app --bin rustyfiles
+# 产物：target\release\rustyfiles.exe（单文件即可运行）
+```
+
+仓库的 `.cargo/config.toml` 已设置 `git-fetch-with-cli = true`（私有依赖走 git 凭据）。如果拉 crates 很慢，给 cargo 配国内镜像后再构建。
+
+### 4. 运行（不要污染自己的设置）
+
+```powershell
+$env:RUSTYFILES_CONFIG_DIR = "$env:TEMP\rf-dev"
+$env:RUSTYFILES_MULTI_INSTANCE = "1"
+cargo run -p rf-app --bin rustyfiles -- C:\path\to\your\repo
+```
+
+- `RUSTYFILES_CONFIG_DIR`：把设置写到独立目录，避免改到日常使用的配置。
+- `RUSTYFILES_MULTI_INSTANCE=1`：允许同时开多个实例，方便对照测试。
+- 面板入口：主窗口底部 `↓ / ↑` 按钮 →「Git 操作面板…」。
+
+### 5. 测试
+
+```powershell
+cargo test -p rf-gitops          # Git 逻辑：24 单元 + 16 集成
+cargo test -p rf-app i18n        # 文案取词/哈希
+cargo test -p rf-app             # 全量（约 30 秒）
+```
+
+集成测试会在 `%TEMP%` 下自建真实 Git 仓库和裸远端，跑完自动删除。
+
+### 6. 代码地图（新增部分）
+
+```
+crates/rf-gitops/                与界面无关的 Git 逻辑（可单测）
+  src/run.rs                     git 子进程（超时、取消、流式输出）
+  src/status.rs                  状态解析
+  src/rules.rs                   三处类型集解析/审计/写回
+  src/size.rs                    体积扫描、缓存、历史残留清单
+  src/ops.rs                     所有写操作的计划/执行/错误翻译
+  tests/integration.rs           真实仓库端到端测试
+
+crates/rf-app/src/git_panel_view.rs     Git 操作面板（六个页签）
+crates/rf-app/src/git_size_view.rs      仓库体积窗口
+crates/rf-app/src/git_ui.rs             同步菜单里的入口
+crates/rf-app/src/i18n.rs               t!() / tf!() 与语言表
+crates/rf-app/src/i18n_en.rs            英文表
+crates/rf-app/locales/zh-Hans.json      中文表（FNV-1a 32 哈希为键）
+```
+
+### 7. 改功能时的约定
+
+- **所有写操作必须先出 `Plan`**（完整命令 + 影响范围），由 UI 确认后再执行；不要在按钮回调里直接调 git。
+- **新增界面文案必须走 `t!()` / `tf!()`**；新增条目要同时补英文/中文表，否则英文界面会显示原文。
+  - 中文表键是文本的 FNV-1a 32（8 位十六进制），可在 `scripts/i18n_check.py` 的算法下复算。
+- **不跑 `cargo fmt`**：上游代码不是 rustfmt 格式，格式化会让 diff 无法审阅。
+- 新增 Git 行为时，优先在 `rf-gitops` 里加函数与集成测试，UI 只做展示与参数收集。
+
+---
+
+## 三、已知限制
+
+- `rf-gitops` 生成的命令说明与错误建议仍是中文（与 git 自身 stderr 同级，属诊断信息）。
+- 历史重写（历史残留 / 历史清理）会改变所有提交哈希，强推只给命令、不代执行。
+- 原「历史与差异」的提交级差异视图已移除，文件差异仍在「状态」页。
