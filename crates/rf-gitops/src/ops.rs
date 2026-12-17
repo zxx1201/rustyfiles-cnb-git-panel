@@ -481,12 +481,13 @@ pub enum AddSpec {
     All,
     /// 面板打开时所在文件夹及其子目录（`git add -- <folder>`）。
     ///
-    /// 提交默认只作用于当前文件夹：在 `prj/xxx/BIT` 里打开面板时，不该把仓库里
+    /// 提交只作用于当前文件夹：在 `prj/xxx/BIT` 里打开面板时，不该把仓库里
     /// 别的工程一起提交。
     Folder(String),
-    /// 按扩展名批量加入（等价 `addv` / `addxilinx` / `addgaoyun` / `addjingwei` 别名）。
-    Types(Vec<String>),
-    /// 明确勾选的文件。
+    /// 明确列出要提交的文件（白名单类型集、勾选的文件都由界面先挑成具体路径）。
+    ///
+    /// 不再直接传扩展名通配符：`git add -- "*.v" "*.sv"` 只要有一个类型没有文件就会整体失败；
+    /// 而且把具体路径交给 `git commit --only -- <路径>` 才能只提交本次加入的文件。
     Paths(Vec<String>),
 }
 
@@ -513,8 +514,15 @@ pub fn add_modes(gitconfig: &str) -> Vec<AddMode> {
 }
 
 /// 带「加入方式」的提交计划。
+///
+/// `Folder` / `Paths` 用 `git commit --only -- <路径>` 提交：普通的 `git commit` 会把暂存区里的
+/// 所有内容都提交，于是「只提交当前文件夹」会把别处已暂存（比如之前 addv 留下的）改动一起带进
+/// 提交，表现成提交了整个仓库。`--only` 只提交列出的路径，其它已暂存内容原样留在暂存区。
 pub fn plan_commit_with(add: &AddSpec, message: &str, no_verify: bool) -> Plan {
     let mut p = Plan::new("提交", Danger::Normal);
+    // 限制本次提交范围的路径；`All` 不限制（`git add -- .` 已经把整个仓库的改动都加入了）。
+    let mut only: Vec<String> = Vec::new();
+    let mut limited = false;
     p = match add {
         AddSpec::All => p
             .affect("当前文件夹（仓库根）里的全部改动")
@@ -522,48 +530,39 @@ pub fn plan_commit_with(add: &AddSpec, message: &str, no_verify: bool) -> Plan {
                 ["add", "--", "."],
                 "把当前文件夹里的所有改动加入暂存区（.gitignore 白名单之外的文件不会被加入）",
             )),
-        AddSpec::Folder(dir) => p
-            .affect(format!("当前文件夹 {dir}/（含子目录）里的全部改动"))
-            .cmd(Cmd::new(
-                ["add".to_string(), "--".to_string(), dir.clone()],
-                "只把当前文件夹及其子目录里的改动加入暂存区",
-            )),
-        AddSpec::Types(types) => {
-            let mut q = p.affect(format!(
-                "按类型批量加入：{}",
-                types.iter().map(|t| format!("*.{t}")).collect::<Vec<_>>().join(" ")
-            ));
-            // One command per type: a type with no files would make a single combined `git add`
-            // fail with "pathspec ... did not match any files" and stage nothing.
-            for ty in types {
-                q.commands.push(
-                    Cmd::new(
-                        ["add".to_string(), "--".to_string(), format!("*.{ty}")],
-                        "按扩展名匹配整个工作区（任何深度）；这个类型没有文件时跳过",
-                    )
-                    .optional(),
-                );
-            }
-            q
+        AddSpec::Folder(dir) => {
+            limited = true;
+            only.push(dir.clone());
+            p.affect(format!("当前文件夹 {dir}/（含子目录）里的全部改动"))
+                .cmd(Cmd::new(
+                    ["add".to_string(), "--".to_string(), dir.clone()],
+                    "只把当前文件夹及其子目录里的改动加入暂存区",
+                ))
         }
-        AddSpec::Paths(paths) => p
-            .affect(format!(
-                "勾选的 {} 个文件",
-                paths.len()
-            ))
-            .cmd(Cmd::new(
-                std::iter::once("add".to_string())
-                    .chain(std::iter::once("--".to_string()))
-                    .chain(paths.iter().cloned()),
-                "把勾选的文件加入暂存区",
-            )),
+        AddSpec::Paths(paths) => {
+            limited = true;
+            only.extend(paths.iter().cloned());
+            p.affect(format!("勾选的 {} 个文件", paths.len()))
+                .cmd(Cmd::new(
+                    std::iter::once("add".to_string())
+                        .chain(std::iter::once("--".to_string()))
+                        .chain(paths.iter().cloned()),
+                    "把勾选的文件加入暂存区",
+                ))
+        }
     };
     p = p.affect(format!("提交说明：{message}"));
     let mut args = vec!["commit".to_string(), "-m".to_string(), message.to_string()];
     if no_verify {
         args.push("--no-verify".to_string());
     }
-    p.cmd(Cmd::new(args, "创建提交"))
+    if limited {
+        // 即使列表为空也要带上 `--only --`：空列表时宁可让 git 报错，也不能退化成提交整个暂存区。
+        args.push("--only".to_string());
+        args.push("--".to_string());
+        args.extend(only);
+    }
+    p.cmd(Cmd::new(args, "创建提交（只提交本次加入的路径，暂存区里其它已暂存内容不动）"))
 }
 
 /// 推送：没有上游时自动 `-u origin <branch>`。
@@ -1772,25 +1771,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn commit_defaults_to_current_folder_and_switches_type_sets() {
+    fn commit_only_includes_the_selected_paths() {
         let all = plan_commit_with(&AddSpec::All, "备份: demo", false);
         assert!(all.commands_text().contains("git add -- ."));
         assert!(all.commands_text().contains("git commit -m \"备份: demo\""));
+        assert!(!all.commands_text().contains("--only"));
 
-        let types = plan_commit_with(
-            &AddSpec::Types(vec!["v".into(), "sv".into()]),
-            "备份: demo",
-            false,
-        );
-        // one command per type, so a type with no files cannot fail the whole add
-        assert!(types.commands_text().contains("git add -- \"*.v\""));
-        assert!(types.commands_text().contains("git add -- \"*.sv\""));
-        assert!(types.commands.iter().all(|c| c.args[0] != "add" || c.optional));
-
-        // the panel opened in a subfolder stages only that folder, not the whole repository
+        // the panel opened in a subfolder stages and commits only that folder, not other staged changes
         let folder = plan_commit_with(&AddSpec::Folder("prj/BIT".into()), "备份: demo", false);
         assert!(folder.commands_text().contains("git add -- prj/BIT"));
+        assert!(folder.commands_text().contains("git commit -m \"备份: demo\" --only -- prj/BIT"));
         assert!(!folder.commands_text().contains("git add -- ."));
+
+        // resolved type-set / ticked paths are committed with --only too
+        let paths = plan_commit_with(&AddSpec::Paths(vec!["a/top.v".into(), "a/sub.v".into()]), "备份: demo", false);
+        assert!(paths.commands_text().contains("git add -- a/top.v a/sub.v"));
+        assert!(paths.commands_text().contains("git commit -m \"备份: demo\" --only -- a/top.v a/sub.v"));
+
+        // an empty list must never fall back to committing everything in the index
+        let none = plan_commit_with(&AddSpec::Paths(Vec::new()), "备份: demo", true);
+        assert!(none.commands_text().contains("--no-verify --only --"));
+        assert!(!none.commands_text().contains("git commit -m \"备份: demo\"\n"));
     }
 
     #[test]

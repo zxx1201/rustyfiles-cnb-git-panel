@@ -747,3 +747,71 @@ fn residue_lists_split_existing_and_deleted_by_size() {
     assert!(text.contains("reflog") && text.contains("gc --prune=now"));
 }
 
+#[test]
+fn committing_a_folder_leaves_other_staged_changes_out() {
+    use rf_gitops::ops;
+
+    let repo = TempRepo::new("commit-folder");
+    repo.write("prj/BIT/top.v", b"a\n");
+    repo.write("prj/BIT/keep.v", b"k\n");
+    repo.write("other/notes.txt", b"b\n");
+    repo.commit("init");
+
+    repo.write("prj/BIT/top.v", b"changed\n");
+    repo.write("prj/BIT/new.v", b"new\n");
+    repo.remove("prj/BIT/keep.v");
+    repo.write("other/notes.txt", b"changed too\n");
+    repo.write("other/extra.txt", b"extra\n");
+    // 别处已经暂存的改动（例如之前一次 addv 留下的）：不能被当前文件夹的提交带上
+    repo.git.run(repo.path(), &["add", "--", "other"]).unwrap();
+
+    let plan = ops::plan_commit_with(&ops::AddSpec::Folder("prj/BIT".into()), "only BIT", false);
+    assert!(plan.commands_text().contains("--only -- prj/BIT"));
+    let result = ops::execute(&repo.git, repo.path(), &plan, &mut |_| {});
+    assert!(result.ok());
+
+    let mut files: Vec<String> = repo
+        .git
+        .text(repo.path(), &["show", "--name-only", "--format=", "HEAD"])
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect();
+    files.sort();
+    assert_eq!(files, vec!["prj/BIT/keep.v", "prj/BIT/new.v", "prj/BIT/top.v"]);
+    let staged = repo.git.text(repo.path(), &["diff", "--cached", "--name-only"]).unwrap();
+    assert!(staged.contains("other/notes.txt"), "别处暂存内容应留在暂存区：{staged}");
+    assert!(staged.contains("other/extra.txt"), "别处新文件应留在暂存区：{staged}");
+    let subject = repo.git.text(repo.path(), &["log", "-1", "--format=%s"]).unwrap();
+    assert_eq!(subject.trim(), "only BIT");
+}
+
+#[test]
+fn committing_listed_paths_leaves_other_staged_changes_out() {
+    use rf_gitops::ops;
+
+    let repo = TempRepo::new("commit-paths");
+    repo.write("a/top.v", b"a\n");
+    repo.write("b/top.v", b"b\n");
+    repo.commit("init");
+    repo.write("a/top.v", b"a changed\n");
+    repo.write("b/top.v", b"b changed\n");
+    repo.write("b/extra.v", b"b extra\n");
+    repo.git.run(repo.path(), &["add", "--", "b"]).unwrap();
+
+    // 对应 addv / 平台类型集 / 勾选的文件：只加入并提交挑出来的路径
+    let plan = ops::plan_commit_with(&ops::AddSpec::Paths(vec!["a/top.v".to_string()]), "only a", false);
+    assert!(plan.commands_text().contains("--only -- a/top.v"));
+    let result = ops::execute(&repo.git, repo.path(), &plan, &mut |_| {});
+    assert!(result.ok());
+
+    let files = repo.git.text(repo.path(), &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+    let files: Vec<&str> = files.lines().filter(|l| !l.is_empty()).collect();
+    assert_eq!(files, vec!["a/top.v"]);
+    let staged = repo.git.text(repo.path(), &["diff", "--cached", "--name-only"]).unwrap();
+    assert!(staged.contains("b/top.v") && staged.contains("b/extra.v"), "b 的暂存内容不能被提交：{staged}");
+    let status = repo.git.text(repo.path(), &["status", "--porcelain"]).unwrap();
+    assert!(!status.contains("a/top.v"), "a/top.v 应已提交：{status}");
+}
+

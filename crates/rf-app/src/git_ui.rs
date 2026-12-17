@@ -104,19 +104,22 @@ fn run_op(cx: &mut App, title: String, root: PathBuf, op: fn(&Path, &mut dyn FnM
     );
 }
 
-/// "Commit changes…": 默认提交当前文件夹的全部改动，并可切换 addv / addxilinx / addgaoyun /
-/// addjingwei 等批量 add 方式（类型集与列表来自本机 ~/.gitconfig 里实际存在的别名，只显示别名命令名）。
+/// "Commit changes…": 默认用 addv 把当前文件夹及子目录里符合白名单类型的改动加入暂存区并提交，
+/// 也可以切换成其它平台类型集（类型集与列表来自本机 ~/.gitconfig 里实际存在的别名，只显示别名命令名）。
+///
+/// 提交范围：总是以当前文件夹为界（`scope`），并且用 `git commit --only -- <文件…>` 只提交本次
+/// 挑出来的文件，不会把暂存区里其它已暂存内容（例如别处之前 addv 留下的）一起提交。
+/// 「当前文件夹全部改动」选项曾导致提交整个仓库，已移除。
 fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &mut Window, cx: &mut App) {
     let modes = rf_gitops::ops::add_modes(&rf_gitops::ops::read_gitconfig_alias());
     let addv = modes.iter().find(|m| m.name == "addv").cloned();
-    // 当前文件夹相对仓库根（`/` 分隔）；在仓库根打开时为空，提交范围退回仓库根。
+    // 当前文件夹相对仓库根（`/` 分隔）；在仓库根打开时为空，表示整个仓库。
     let scope = current
         .as_deref()
         .and_then(|c| c.strip_prefix(&root).ok())
         .map(|r| r.to_string_lossy().replace('\\', "/"))
         .filter(|r| !r.is_empty());
-    // 两行选项，避免一行塞八个分段按钮被对话框裁掉：
-    // 行1 = 加入方式（默认「当前文件夹全部改动」），行2 = 平台类型集（默认不切换）。
+    // 行1 = 加入方式（只有 addv，默认选中；原「当前文件夹全部改动」已删除），行2 = 平台类型集（默认不切换）。
     let row1 = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let row2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let platforms: Vec<rf_gitops::ops::AddMode> = modes.iter().filter(|m| m.name != "addv").cloned().collect();
@@ -124,12 +127,15 @@ fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &m
     for m in &platforms {
         platform_options.push(m.name.clone().into());
     }
-    let mut stage_options: Vec<SharedString> = vec!["当前文件夹全部改动".into()];
+    let mut stage_options: Vec<SharedString> = Vec::new();
     if addv.is_some() {
         stage_options.push("addv".into());
     }
 
-    let mut preview = String::from("将执行（按所选组合）：\n· 当前文件夹及子目录的全部改动：git add -- <当前文件夹>/\n· addv：按白名单类型加入有改动的文件\n· 平台类型集：按该集合的类型加入有改动的文件\n然后：git commit -m \"<提交说明>\"\n\n（选了平台类型集时以它为准；完整命令行会在任务开始时原样显示；.gitignore 白名单之外的文件不会被加入）");
+    let mut preview = String::from("将执行（按所选组合）：\n· addv：在当前文件夹范围内按白名单类型挑出有改动的文件 → git add -- <文件…> → git commit --only -- <同样的文件>\n· 平台类型集：在当前文件夹范围内按该集合的类型挑出有改动的文件 → 同样只提交这些文件\n然后：git commit -m \"<提交说明>\"（--only 只提交本次加入的文件，暂存区里其它已暂存内容不会被带上）\n\n完整命令行会在任务开始时原样显示；.gitignore 白名单之外的文件不会被加入");
+    if addv.is_none() {
+        preview.push_str("\n\n~/.gitconfig 里没有 addv 别名；请先在「规则」页生成 addv，或选择平台类型集。");
+    }
     if platforms.is_empty() {
         preview.push_str("\n\n~/.gitconfig 里没有其它别名类型集，可在「规则」页新建。");
     }
@@ -137,36 +143,31 @@ fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &m
     let (view2, root2) = (view.clone(), root.clone());
     let addv2 = addv.clone();
     let platforms2 = platforms.clone();
-    let (s1, s2) = (row1.clone(), row2.clone());
+    let s2 = row2.clone();
     let scope2 = scope.clone();
     let go = Button::new(t!("Kaydet"), Kind::Primary, move |msg, _, cx| {
         let msg = msg.unwrap_or_default().trim().to_string();
         if msg.is_empty() {
             return Err(t!("Ne değiştiğini kısaca yazın").into());
         }
-        let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
-            Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
-            None if s1.get() == 0 => match &scope2 {
-                Some(rel) => rf_gitops::ops::AddSpec::Folder(rel.clone()),
-                None => rf_gitops::ops::AddSpec::All,
-            },
-            None => match &addv2 {
-                Some(m) => rf_gitops::ops::AddSpec::Types(m.types.clone()),
-                None => match &scope2 {
-                    Some(rel) => rf_gitops::ops::AddSpec::Folder(rel.clone()),
-                    None => rf_gitops::ops::AddSpec::All,
-                },
-            },
+        let chosen = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
+            Some(m) => Some((m.name.clone(), m.types.clone())),
+            None => addv2.as_ref().map(|m| (m.name.clone(), m.types.clone())),
         };
-        let plan = rf_gitops::ops::plan_commit_with(&add, &msg, false);
-        run_plan(cx, plan, root2.clone(), view2.clone());
+        let Some((mode_name, types)) = chosen else {
+            return Err("~/.gitconfig 里没有 addv 别名；请先在「规则」页生成 addv，或选择平台类型集".into());
+        };
+        run_commit(cx, root2.clone(), view2.clone(), mode_name, types, scope2.clone(), msg);
         Ok(())
     });
-    let mut choices = vec![prompt::Choice {
-        label: "加入方式".into(),
-        options: stage_options,
-        selected: row1,
-    }];
+    let mut choices = Vec::new();
+    if !stage_options.is_empty() {
+        choices.push(prompt::Choice {
+            label: "加入方式".into(),
+            options: stage_options,
+            selected: row1,
+        });
+    }
     if !platforms.is_empty() {
         choices.push(prompt::Choice {
             label: "平台类型集".into(),
@@ -177,8 +178,8 @@ fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &m
     prompt::show_with(
         t!("Değişiklikleri kaydet"),
         Some(match &scope {
-            Some(rel) => format!("默认提交当前文件夹 {rel}/ 及子目录里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"),
-            None => format!("默认提交当前文件夹（仓库根）里的全部改动；也可以切换成 addv 或某个平台类型集批量加入。\n\n{preview}"),
+            Some(rel) => format!("在 {rel}/ 及子目录里按白名单类型用 addv 加入并提交改动（只提交本次挑出的文件，不会带上其它已暂存内容）；也可以切换成某个平台类型集。\n\n{preview}"),
+            None => format!("在仓库根目录按白名单类型用 addv 加入并提交改动（只提交本次挑出的文件，不会带上其它已暂存内容）；也可以切换成某个平台类型集。\n\n{preview}"),
         }),
         Some((String::new(), t!("Örneğin: Kapak resmi güncellendi").to_string())),
         choices,
@@ -188,16 +189,34 @@ fn commit_dialog(view: View, root: PathBuf, current: Option<PathBuf>, window: &m
     );
 }
 
-/// 执行一个 `rf_gitops::ops::Plan`：Status Center 里逐条回显命令与输出，结束后刷新列表。
-fn run_plan(cx: &mut App, plan: rf_gitops::ops::Plan, root: PathBuf, view: View) {
-    let title = format!("{} {}", plan.title, repo_name(&root));
-    let commands = plan.commands_text();
+/// 执行一次按白名单类型集的提交：先在后台读仓库状态，在当前文件夹范围内按 `types` 挑出有改动的文件，
+/// 再执行 `git add -- <文件…>` + `git commit --only -- <文件…>`。命令与输出在 Status Center 里逐条回显。
+fn run_commit(cx: &mut App, root: PathBuf, view: View, mode: String, types: Vec<String>, scope: Option<String>, msg: String) {
+    let title = format!("提交 {}", repo_name(&root));
     crate::status_center::start_with(
         cx,
         title,
         move |t| {
-            (t.on_progress)(0, 0, Some(format!("$ {commands}")));
             let git = rf_gitops::Git::new();
+            let entries = rf_gitops::status::status(&git, &root, false)
+                .map_err(|e| anyhow::anyhow!("读取仓库状态失败：{e}"))?;
+            let entries: Vec<_> = entries
+                .into_iter()
+                .filter(|e| match &scope {
+                    Some(rel) => e.path == *rel || e.path.starts_with(&format!("{rel}/")),
+                    None => true,
+                })
+                .collect();
+            let paths = rf_gitops::ops::paths_of_types(&entries, &types);
+            if paths.is_empty() {
+                let where_ = match &scope {
+                    Some(rel) => format!("当前文件夹 {rel}/ 下"),
+                    None => "仓库里".to_string(),
+                };
+                return Err(anyhow::anyhow!("{where_}没有符合 {mode} 白名单类型的改动文件"));
+            }
+            let plan = rf_gitops::ops::plan_commit_with(&rf_gitops::ops::AddSpec::Paths(paths), &msg, false);
+            (t.on_progress)(0, 0, Some(format!("$ {}", plan.commands_text())));
             let result = rf_gitops::ops::execute(&git, &root, &plan, &mut |line| {
                 (t.on_progress)(0, 0, Some(line.to_string()));
             });

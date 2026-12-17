@@ -3241,7 +3241,7 @@ impl GitPanel {
             _ => t!("Hook precheck: this repository has no pre-commit, so extensions are not checked.").to_string(),
         };
 
-        // 加入方式：默认「当前文件夹全部改动」，可切换 addv 或某个平台类型集。
+        // 加入方式：默认 addv（原「当前文件夹全部改动」会连带提交整个暂存区，已移除），可切换勾选的文件或平台类型集。
         // 两行选项，避免一行塞八个分段按钮被对话框裁掉。
         let row1 = std::rc::Rc::new(std::cell::Cell::new(0usize));
         let row2 = std::rc::Rc::new(std::cell::Cell::new(0usize));
@@ -3251,14 +3251,12 @@ impl GitPanel {
         for m in &platforms {
             platform_options.push(m.name.clone().into());
         }
-        let mut stage_options: Vec<SharedString> = vec![
-            t!("Every change in this folder").into(),
-            t!("The ticked files").into(),
-        ];
+        let mut stage_options: Vec<SharedString> = Vec::new();
         if addv.is_some() {
             stage_options.push("addv".into());
         }
-        let mut preview = tf!("Commands (per the choices):\n· Every change in this folder: git add -- <this folder>/\n· The ticked files: git add -- <ticked paths>\n· addv: git add -- the changed files of these types\n· Platform type set: git add -- the changed files of that set's types\nThen: git commit -m \"<message>\"\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.");
+        stage_options.push(t!("The ticked files").into());
+        let mut preview = t!("Commands (per the choices):\n· addv: git add -- the changed files of these types in this folder, then git commit --only -- the same files\n· The ticked files: git add -- <ticked paths>, then git commit --only -- the same files\n· Platform type set: git add -- the changed files of that set's types in this folder, then the same commit\nThen: git commit -m \"<message>\" (only the files added now are committed; other staged changes stay staged)\n\nThe tick boxes only apply to \"The ticked files\" (all ticked by default, at most 60 listed); a platform type set takes precedence.").to_string();
         if platforms.is_empty() {
             preview.push_str("\n\n");
             preview.push_str(t!("No other alias type sets are defined in ~/.gitconfig; you can create them on the Rules page."));
@@ -3266,8 +3264,10 @@ impl GitPanel {
         let (s1, s2) = (row1.clone(), row2.clone());
         let platforms2 = platforms.clone();
         let addv2 = addv.clone();
+        let entries2 = entries.clone();
+        let file_list2 = file_list.clone();
+        let rcs2 = rcs.clone();
         let scope = self.base_rel();
-        let scope2 = scope.clone();
         let scope3 = scope.clone();
 
         let this = cx.entity().downgrade();
@@ -3278,38 +3278,19 @@ impl GitPanel {
                 if msg.is_empty() {
                     return Err(t!("The commit message cannot be empty (template: scope: action + result)").into());
                 }
-                // 类型集也按清单挑文件：`git add -- "*.v" "*.sv" …` 会因某个扩展名没有文件而整体失败。
-                let types_of = |m: &ops::AddMode| -> Result<ops::AddSpec, String> {
-                    let paths = ops::paths_of_types(&entries, &m.types);
-                    if paths.is_empty() {
-                        return Err(tf!("No changed files of the type set {}", m.name));
-                    }
-                    Ok(ops::AddSpec::Paths(paths))
-                };
-                let add = match s2.get().checked_sub(1).and_then(|i| platforms2.get(i)) {
-                    Some(m) => types_of(m)?,
-                    None => match s1.get() {
-                        0 => match &scope {
-                            Some(rel) => ops::AddSpec::Folder(rel.clone()),
-                            None => ops::AddSpec::All,
-                        },
-                        1 => ops::AddSpec::Paths(
-                            file_list
-                                .iter()
-                                .zip(rcs.iter())
-                                .filter(|(_, on)| on.get())
-                                .map(|(f, _)| f.clone())
-                                .collect(),
-                        ),
-                        _ => match &addv2 {
-                            Some(m) => types_of(m)?,
-                            None => match &scope {
-                                Some(rel) => ops::AddSpec::Folder(rel.clone()),
-                                None => ops::AddSpec::All,
-                            },
-                        },
-                    },
-                };
+                let ticked: Vec<String> = file_list2
+                    .iter()
+                    .zip(rcs2.iter())
+                    .filter(|(_, on)| on.get())
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                let add = dialog_add_spec(
+                    s2.get().checked_sub(1).and_then(|i| platforms2.get(i)),
+                    addv2.as_ref(),
+                    s1.get(),
+                    &entries2,
+                    &ticked,
+                )?;
                 let plan = ops::plan_commit_with(&add, &msg, false);
                 let _ = window;
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
@@ -3318,16 +3299,31 @@ impl GitPanel {
         });
         let no_verify = Button::new(t!("Commit with --no-verify"), Kind::Normal, {
             let this = this.clone();
+            let entries = entries.clone();
+            let file_list = file_list.clone();
+            let rcs = rcs.clone();
+            let platforms = platforms.clone();
+            let addv = addv.clone();
+            let (s1, s2) = (row1.clone(), row2.clone());
             move |value, window, cx| {
                 let msg = value.unwrap_or_default().trim().to_string();
                 if msg.is_empty() {
                     return Err(t!("A skipped hook must be explained in the commit message").into());
                 }
                 let msg = format!("{msg}\n\n(no-verify: 已确认跳过 pre-commit)");
-                let add = match &scope2 {
-                    Some(rel) => ops::AddSpec::Folder(rel.clone()),
-                    None => ops::AddSpec::All,
-                };
+                let ticked: Vec<String> = file_list
+                    .iter()
+                    .zip(rcs.iter())
+                    .filter(|(_, on)| on.get())
+                    .map(|(f, _)| f.clone())
+                    .collect();
+                let add = dialog_add_spec(
+                    s2.get().checked_sub(1).and_then(|i| platforms.get(i)),
+                    addv.as_ref(),
+                    s1.get(),
+                    &entries,
+                    &ticked,
+                )?;
                 let plan = ops::plan_commit_with(&add, &msg, true);
                 let _ = window;
                 let _ = this.update(cx, |v, cx| v.execute_plan(plan, cx));
@@ -4089,6 +4085,38 @@ fn json_escape(s: &str) -> String {
         .replace('"', "\\\"")
         .replace('\r', "")
         .replace('\n', "\\n")
+}
+
+/// 提交对话框选中的加入方式 → 实际要提交的路径。
+///
+/// 平台类型集优先；否则有 addv 时 `stage == 0` 是 addv，否则是勾选的文件。类型集按面板当前文件夹的
+/// 状态清单（`entries`）挑成具体路径，`plan_commit_with` 再用 `--only -- <路径…>` 只提交这些文件。
+fn dialog_add_spec(
+    platform: Option<&ops::AddMode>,
+    addv: Option<&ops::AddMode>,
+    stage: usize,
+    entries: &[Entry],
+    ticked: &[String],
+) -> Result<ops::AddSpec, String> {
+    let types_of = |m: &ops::AddMode| -> Result<ops::AddSpec, String> {
+        let paths = ops::paths_of_types(entries, &m.types);
+        if paths.is_empty() {
+            return Err(tf!("No changed files of the type set {}", m.name));
+        }
+        Ok(ops::AddSpec::Paths(paths))
+    };
+    if let Some(m) = platform {
+        return types_of(m);
+    }
+    if let Some(m) = addv
+        && stage == 0
+    {
+        return types_of(m);
+    }
+    if ticked.is_empty() {
+        return Err(t!("Tick at least one file first, or choose addv / a platform type set").to_string());
+    }
+    Ok(ops::AddSpec::Paths(ticked.to_vec()))
 }
 
 /// 解析扩展名列表（逗号、分号、顿号或空白分隔；去掉 `*.` / `.` 前缀并转小写）。
