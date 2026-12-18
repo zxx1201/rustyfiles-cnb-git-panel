@@ -7,7 +7,7 @@ use crate::t;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
@@ -633,6 +633,7 @@ struct Cols {
     tags: bool,
     git: bool,
     sync: bool,
+    note: bool,
     /// commit message, author, date, hash
     commit: [bool; 4],
 }
@@ -640,7 +641,7 @@ struct Cols {
 /// The widths the Details columns after Name are drawn at (see `FolderView::drawn_widths`).
 struct DrawnWidths {
     /// as `FolderView::col_widths`
-    cols: [f32; 11],
+    cols: [f32; 12],
     /// the Type column's (Location in results from several folders)
     kind: Pixels,
     /// the property columns', in their order
@@ -649,11 +650,11 @@ struct DrawnWidths {
     cut: Option<usize>,
 }
 
-/// The Name column's index for the column drag (the other columns are 0..11, see `col_widths`).
-const NAME_COL: usize = 11;
+/// The Name column's index for the column drag (the other columns are 0..12, see `col_widths`).
+const NAME_COL: usize = 12;
 /// The Location column's index for the column drag: in search results it stands where the Type column stands in a folder, but it
 /// keeps a width of its own (`ColumnPrefs::location_width`, issue 2417).
-const LOCATION_COL: usize = 12;
+const LOCATION_COL: usize = 13;
 
 /// The Location column's width now: the drag in progress wins, then the width the user dragged it to, then the automatic share of
 /// the free width. Pure.
@@ -684,11 +685,12 @@ pub(crate) enum ColKey {
     Created,
     Kind,
     Size,
+    Note,
 }
 
 impl ColKey {
     /// The order they always stood in.
-    pub(crate) const DEFAULT: [ColKey; 11] = [
+    pub(crate) const DEFAULT: [ColKey; 12] = [
         ColKey::Tags,
         ColKey::Git,
         ColKey::Sync,
@@ -700,6 +702,7 @@ impl ColKey {
         ColKey::Created,
         ColKey::Kind,
         ColKey::Size,
+        ColKey::Note,
     ];
 
     /// The name the order is saved under.
@@ -716,6 +719,7 @@ impl ColKey {
             ColKey::Created => "created",
             ColKey::Kind => "type",
             ColKey::Size => "size",
+            ColKey::Note => "note",
         }
     }
 
@@ -1201,7 +1205,7 @@ pub struct FolderView {
     row_size: u8,
     /// Column resize in progress: (column, mouse x at start, width at start), live widths.
     col_drag: Option<(usize, f32, f32)>,
-    col_live: Option<[f32; 11]>,
+    col_live: Option<[f32; 12]>,
     /// The grouped Grid's lines and, per visible index, the line its row of tiles starts at; with what they were made for (rows,
     /// visible items, columns, slices per row).
     grid_units: std::rc::Rc<(Vec<GridUnit>, Vec<usize>)>,
@@ -1511,6 +1515,21 @@ pub struct FolderView {
     /// Type-to-select buffer and when it was last extended.
     typeahead: (String, Instant),
     _rename_sub: Option<Subscription>,
+    /// 当前文件夹的备注（条目名 → 备注），存在文件夹内的隐藏文件 `folder_notes::NOTES_FILE` 里。
+    notes: crate::folder_notes::Notes,
+    /// 已读取备注的文件夹（`None`：还没读到）。
+    notes_dir: Option<PathBuf>,
+    /// 正在就地编辑备注的条目下标，以及它的输入框。
+    note_edit: Option<(u32, Entity<gpui_kit::component::input::InputState>)>,
+    _note_sub: Option<Subscription>,
+    /// 备注每次改动都加一；异步读取备注时用它丢弃过期的结果。
+    notes_serial: u64,
+    /// 延迟保存的代次：连续输入只保留最后一次。
+    notes_save_gen: u64,
+    /// 内存里有还没写进备注文件的改动。
+    notes_dirty: bool,
+    /// 每次后台写入加一；拿到锁时已不是最新一次就跳过，保证最后一次改动最终落盘。
+    notes_write_seq: Arc<AtomicU64>,
     /// Pending WinUI-style content transition armed on navigation and started when content arrives.
     pending_nav_anim: Option<crate::nav_anim::NavTransition>,
     /// Active WinUI-style content transition `(kind, unique_serial, started)`.
@@ -1813,6 +1832,14 @@ impl FolderView {
             multi: None,
             net_place: Default::default(),
             _rename_sub: None,
+            notes: Default::default(),
+            notes_dir: None,
+            note_edit: None,
+            _note_sub: None,
+            notes_serial: 0,
+            notes_save_gen: 0,
+            notes_dirty: false,
+            notes_write_seq: Arc::new(AtomicU64::new(0)),
             drag_origin: None,
             native_menu: false,
             prepared_menu: None,
@@ -3030,6 +3057,42 @@ impl FolderView {
             self.size_queue.clear();
             for (b, _) in self.size_batches.drain(..) {
                 b.cancel();
+            }
+            // 同一文件夹刷新时保留已加载/正在编辑的备注（也避免和后台保存抢文件）；换文件夹才写回旧备注并读新文件夹的
+            let keep_notes = self.location().path().is_some_and(|p| self.notes_dir.as_deref() == Some(p));
+            if !keep_notes {
+                if self.note_edit.is_some() {
+                    self.commit_note_edit(cx);
+                } else if self.notes_dirty {
+                    self.notes_save_gen += 1;
+                    self.flush_notes(cx);
+                }
+                self.note_edit = None;
+                self._note_sub = None;
+                self.notes.clear();
+                self.notes_dir = None;
+                self.notes_dirty = false;
+                self.notes_serial += 1;
+                // 读取新文件夹里的隐藏备注文件（后台线程；过期的读取结果丢弃）
+                if let Location::Path(dir) = self.location().clone() {
+                    if !crate::archive_view::is_browsable_path(&dir) {
+                        let generation = self.generation;
+                        let serial = self.notes_serial;
+                        let dir2 = dir.clone();
+                        let task = cx.background_spawn(async move { crate::folder_notes::load(&dir2) });
+                        cx.spawn(async move |this, cx| {
+                            let notes = task.await;
+                            let _ = this.update(cx, |v, cx| {
+                                if v.generation == generation && v.notes_serial == serial && v.location().path() == Some(dir.as_path()) {
+                                    v.notes = notes;
+                                    v.notes_dir = Some(dir);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
             }
         }
         if soft {
@@ -7451,6 +7514,147 @@ impl FolderView {
         self._rename_sub = sub;
     }
 
+    /// 开始就地编辑条目 `ei`（名为 `name` 的文件/文件夹）的备注。
+    fn begin_note_edit(&mut self, ei: u32, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dir) = self.location().path().map(Path::to_path_buf) else { return };
+        // 备注还没读进来（刚打开文件夹就点）：先同步读一次，避免晚到的异步结果覆盖刚输入的内容
+        if self.notes_dir.as_deref() != Some(dir.as_path()) {
+            self.notes = crate::folder_notes::load(&dir);
+            self.notes_dir = Some(dir);
+            self.notes_serial += 1;
+        }
+        self.commit_note_edit(cx);
+        let initial = self.notes.get(&name).cloned().unwrap_or_default();
+        let placeholder = t!("Not ekle…").to_string();
+        let inp = cx.new(|cx| {
+            let mut s = gpui_kit::component::input::InputState::new(window, cx).placeholder(placeholder);
+            s.set_value(initial, window, cx);
+            s
+        });
+        let name2 = name.clone();
+        let sub = cx.subscribe_in(&inp, window, move |this: &mut FolderView, state: &Entity<gpui_kit::component::input::InputState>, ev: &gpui_kit::component::input::InputEvent, window, cx| {
+            if !this.note_edit.as_ref().is_some_and(|(_, i)| i == state) {
+                return;
+            }
+            match ev {
+                // 实时：每输入一个字就更新内存里的备注，并安排写回隐藏文件
+                gpui_kit::component::input::InputEvent::Change => {
+                    let text = state.read(cx).value().to_string();
+                    this.set_note(&name2, text, cx);
+                }
+                gpui_kit::component::input::InputEvent::PressEnter { .. } => this.finish_note_edit(window, cx),
+                // (输入框自己的右键菜单打开时不算失焦，同重命名)
+                gpui_kit::component::input::InputEvent::Blur if !crate::fluent_menu::is_open(cx) => this.finish_note_edit(window, cx),
+                _ => {}
+            }
+        });
+        self.note_edit = Some((ei, inp.clone()));
+        self._note_sub = Some(sub);
+        let len = inp.read(cx).value().len();
+        inp.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.set_selected_range(len..len, cx);
+        });
+        cx.notify();
+    }
+
+    /// 输入框内容变化：立即更新内存里的备注（实时生效）并安排延迟写回隐藏文件。
+    fn set_note(&mut self, name: &str, text: String, cx: &mut Context<Self>) {
+        let changed = if text.trim().is_empty() {
+            self.notes.remove(name).is_some()
+        } else if self.notes.get(name).map(String::as_str) != Some(text.as_str()) {
+            self.notes.insert(name.to_string(), text);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.notes_serial += 1;
+            self.notes_dirty = true;
+            self.schedule_notes_save(cx);
+        }
+    }
+
+    /// 结束当前备注编辑：去掉首尾空白，立即写回隐藏文件，并把键盘还给文件列表。
+    fn finish_note_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.note_edit.is_none() {
+            return;
+        }
+        self.commit_note_edit(cx);
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 收起备注输入框（保留已输入的内容），整理后立即保存。
+    fn commit_note_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((ei, _)) = self.note_edit.take() else { return };
+        self._note_sub = None;
+        if let Some(name) = self.entries.get(ei as usize).map(|e| e.name.to_string()) {
+            if let Some(v) = self.notes.get(&name).cloned() {
+                let trimmed = v.trim().to_string();
+                if trimmed.is_empty() {
+                    self.notes.remove(&name);
+                } else if trimmed != v {
+                    self.notes.insert(name, trimmed);
+                }
+            }
+        }
+        self.notes_serial += 1;
+        self.notes_save_gen += 1;
+        self.notes_dirty = true;
+        self.flush_notes(cx);
+    }
+
+    /// 延迟保存：连续输入时只在停顿后写一次文件（目录监视器也就不会被每个按键打扰）。
+    fn schedule_notes_save(&mut self, cx: &mut Context<Self>) {
+        self.notes_save_gen += 1;
+        let generation = self.notes_save_gen;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(350)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.notes_save_gen == generation {
+                    v.flush_notes(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 把当前文件夹的备注交给后台线程写入隐藏文件；更晚的改动会取代更早的写入。
+    fn flush_notes(&mut self, cx: &mut Context<Self>) {
+        let Some(dir) = self.notes_dir.clone() else { return };
+        self.notes_dirty = false;
+        let notes = self.notes.clone();
+        let seq = self.notes_write_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let shared = self.notes_write_seq.clone();
+        cx.background_spawn(async move {
+            // (串行写同一个临时文件；拿到锁时若已有更新的改动，这次旧快照就不必写了)
+            static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if shared.load(Ordering::Relaxed) != seq {
+                return;
+            }
+            if let Err(e) = crate::folder_notes::save(&dir, &notes) {
+                log::warn!("notes: could not save {}: {e}", crate::folder_notes::notes_path(&dir).display());
+            }
+        })
+        .detach();
+    }
+
+    /// 条目改名后把它的备注跟到新名字上（备注按条目名保存）。
+    pub(crate) fn note_renamed(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if old == new {
+            return;
+        }
+        if let Some(v) = self.notes.remove(old) {
+            self.notes.insert(new.to_string(), v);
+            self.notes_serial += 1;
+            self.notes_dirty = true;
+            self.flush_notes(cx);
+            cx.notify();
+        }
+    }
+
     /// Select these names (in the current folder) as soon as they're listed: a paste or a copy
     /// into this folder shows what arrived, like Explorer does.
     pub(crate) fn select_when_listed(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
@@ -8103,11 +8307,11 @@ impl FolderView {
     /// Column widths (modified, created, type, size, tags, git, sync): the live drag, else Settings, with every column nobody has
     /// dragged at the width its content measures (`auto_cols.rs`).
     /// …then the commit columns (message, author, date, hash) at 7..11.
-    fn col_widths(&self, cx: &App) -> [f32; 11] {
+    fn col_widths(&self, cx: &App) -> [f32; 12] {
         self.col_live.unwrap_or_else(|| {
             let c = self.col_prefs(cx);
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
-            self.auto_cols.apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3]].map(f32::from))
+            self.auto_cols.apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.note_width].map(f32::from))
         })
     }
 
@@ -8168,7 +8372,9 @@ impl FolderView {
         let date = take(c.git_date && repo, w[9]);
         let author = take(c.git_author && repo, w[8]);
         let hash = take(c.git_hash && repo, w[10]);
-        Cols { modified, created, kind, size, tags, git, sync, commit: [message, author, date, hash] }
+        // 备注存在当前文件夹自己的隐藏文件里：只在本机普通文件夹显示（搜索结果、压缩包、手机等没有对应文件夹）
+        let note = take(c.note && !self.is_search() && self.location().path().is_some_and(|p| !crate::archive_view::is_browsable_path(p)), w[11]);
+        Cols { modified, created, kind, size, tags, git, sync, note, commit: [message, author, date, hash] }
     }
 
     /// The Details columns after Name, sideways: how wide they are together, and how much of that the pane shows beside the Name
@@ -8205,6 +8411,7 @@ impl FolderView {
                     ColKey::Created => (vis.created, 1),
                     ColKey::Kind => (vis.kind, 2),
                     ColKey::Size => (vis.size, 3),
+                    ColKey::Note => (vis.note, 11),
                 };
                 on.then_some(i)
             })
@@ -8246,7 +8453,7 @@ impl FolderView {
         let vis = self.visible_cols(cx);
         let w = self.col_widths(cx);
         let mut used = 0.;
-        for (on, width) in [(vis.modified, w[0]), (vis.created, w[1]), (vis.size, w[3]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6])] {
+        for (on, width) in [(vis.modified, w[0]), (vis.created, w[1]), (vis.size, w[3]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6]), (vis.note, w[11])] {
             if on {
                 used += width;
             }
@@ -8344,7 +8551,7 @@ impl FolderView {
         let vis = self.visible_cols(cx);
         let w = self.col_widths(cx);
         let mut used = 0.;
-        for (on, width) in [(vis.modified, w[0]), (vis.created, w[1]), (vis.size, w[3]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6])] {
+        for (on, width) in [(vis.modified, w[0]), (vis.created, w[1]), (vis.size, w[3]), (vis.tags, w[4]), (vis.git, w[5]), (vis.sync, w[6]), (vis.note, w[11])] {
             if on {
                 used += width;
             }
@@ -8530,6 +8737,9 @@ impl FolderView {
                     let right = !cx.global::<crate::settings::Settings>().windows_file_explorer_theme;
                     cells.push((ColKey::Size, col("h-size", t!("Boyut"), SortKey::Size, Some(px(w[3])), right, cx).relative().child(handle(3, cx))));
                 }
+                if vis.note {
+                    cells.push((ColKey::Note, plain("h-note", t!("Not"), w[11]).child(handle(11, cx))));
+                }
                 let accent = p.accent;
                 let cells: Vec<(ColKey, AnyElement)> = cells
                     .into_iter()
@@ -8584,7 +8794,8 @@ impl FolderView {
         match ix {
             0..=3 => c.widths[ix] = width,
             4..=6 => c.extra_widths[ix - 4] = width,
-            _ => c.git_widths[(ix - 7).min(3)] = width,
+            7..=10 => c.git_widths[ix - 7] = width,
+            _ => c.note_width = width,
         }
     }
 
@@ -8624,6 +8835,7 @@ impl FolderView {
             c.widths = d.widths;
             c.extra_widths = d.extra_widths;
             c.git_widths = d.git_widths;
+            c.note_width = d.note_width;
             c.location_width = d.location_width;
         });
         self.fit_name_col(window, cx);
@@ -8646,7 +8858,8 @@ impl FolderView {
         let stock = match ix {
             0..=3 => d.widths[ix],
             4..=6 => d.extra_widths[ix - 4],
-            _ => d.git_widths[(ix - 7).min(3)],
+            7..=10 => d.git_widths[ix - 7],
+            _ => d.note_width,
         };
         self.update_cols(cx, |c| Self::store_col_width(c, ix, stock));
         cx.notify();
@@ -8711,6 +8924,7 @@ impl FolderView {
         let show_created = vis.created;
         let show_type = vis.kind;
         let show_size = vis.size;
+        let show_note = vis.note;
         let drawn = self.drawn_widths(cx);
         let (type_w, cw) = (drawn.kind, drawn.cols);
         let name_w = self.name_fixed(cx);
@@ -8922,6 +9136,8 @@ impl FolderView {
             };
             let rename_input = self.renaming.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let renaming_row = rename_input.is_some();
+            let note_text = self.notes.get(&*e.name).cloned().unwrap_or_default();
+            let note_input = self.note_edit.as_ref().filter(|(i, _)| *i == ei).map(|(_, inp)| inp.clone());
             let name_el: AnyElement = match rename_input {
                 // the box grows to the left (border + padding) so the text keeps its place
                 Some(inp) => div()
@@ -9162,6 +9378,54 @@ impl FolderView {
                         }
                     };
                     cells.push((ColKey::Size, cell.into_any_element()));
+                    }
+                    if show_note {
+                        let cell = div().w(px(cw[11])).flex_shrink_0().px_2().flex().items_center().overflow_hidden();
+                        let cell = match note_input {
+                            // 正在编辑：输入框直接放在单元格里，内容随输入实时保存
+                            Some(inp) => cell.child(
+                                div()
+                                    .w_full()
+                                    .h(px(24.))
+                                    .px_1()
+                                    .flex()
+                                    .items_center()
+                                    .rounded(px(4.))
+                                    .bg(p.card_bg)
+                                    .border_1()
+                                    .border_color(p.accent)
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| this.finish_note_edit(window, cx)))
+                                    .child(crate::text_menu::input(&inp).appearance(false)),
+                            ),
+                            None => {
+                                let name = e.name.to_string();
+                                let has_note = !note_text.is_empty();
+                                let text = if has_note { note_text.clone() } else { t!("Not ekle…").to_string() };
+                                cell.child(
+                                    div()
+                                        .id(("note", vi))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .h_full()
+                                        .flex()
+                                        .items_center()
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .text_color(if has_note { p.text_secondary } else { p.text_tertiary })
+                                        .hover(|s| s.text_color(p.accent))
+                                        .child(div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(text))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.begin_note_edit(ei, name.clone(), window, cx);
+                                            }),
+                                        ),
+                                )
+                            }
+                        };
+                        cells.push((ColKey::Note, cell.into_any_element()));
                     }
                     in_col_order(&col_order(&self.col_prefs(cx).order), cells)
                 })
@@ -12900,5 +13164,16 @@ mod grid_rename_tests {
         assert_eq!(strip_rename_newlines("hello\nworld"), "helloworld");
         assert_eq!(strip_rename_newlines("a\r\nb\nc\r"), "abc");
         assert_eq!(strip_rename_newlines("plain.txt"), "plain.txt");
+    }
+}
+
+impl Drop for FolderView {
+    fn drop(&mut self) {
+        // 关闭标签/窗口时还有没落盘的备注：同步写一次，不丢最后输入的内容
+        if self.notes_dirty {
+            if let Some(dir) = self.notes_dir.as_ref() {
+                let _ = crate::folder_notes::save(dir, &self.notes);
+            }
+        }
     }
 }

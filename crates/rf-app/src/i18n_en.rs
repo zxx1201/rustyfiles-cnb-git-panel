@@ -107,6 +107,8 @@ pub const EN: &[(&str, &str)] = &[
     ("Konum", "Location"),
     ("Tür", "Type"),
     ("Boyut", "Size"),
+    ("Not", "Note"),
+    ("Not ekle…", "Add a note…"),
     ("Klasör açılamadı", "Couldn't open folder"),
     ("Bu klasör boş", "This folder is empty"),
     ("Eşleşen öğe yok", "No matching items"),

@@ -994,6 +994,7 @@ impl FolderView {
             fixed(t!("Oluşturma tarihi"), c.created, |c| c.created = !c.created),
             fixed(t!("Tür"), c.kind, |c| c.kind = !c.kind),
             fixed(t!("Boyut"), c.size, |c| c.size = !c.size),
+            fixed(t!("Not"), c.note, |c| c.note = !c.note),
         ];
         let chosen = self.props_chosen(cx);
         if !chosen.is_empty() {

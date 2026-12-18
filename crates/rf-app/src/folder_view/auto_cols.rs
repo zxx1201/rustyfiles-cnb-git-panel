@@ -80,7 +80,7 @@ pub(super) struct AutoCols {
 
 impl AutoCols {
     /// The stored widths with every automatic column at its measured width. Pure.
-    pub(super) fn apply(&self, mut stored: [f32; 11]) -> [f32; 11] {
+    pub(super) fn apply(&self, mut stored: [f32; 12]) -> [f32; 12] {
         for ix in 0..STOCK_W.len() {
             if let (true, Some(w)) = (automatic(ix, stored[ix]), self.w[ix]) {
                 stored[ix] = w;
@@ -259,8 +259,8 @@ mod tests {
     #[test]
     fn a_dragged_column_keeps_its_width_and_only_the_stock_width_is_automatic() {
         let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true };
-        let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90.];
-        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90.], "all automatic but sync and the commit columns");
+        let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90., 200.];
+        assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 150., 240., 130., 140., 90., 200.], "all automatic but sync, the commit columns and the note column");
         stored[2] = 220.; // the user widened the type column
         assert_eq!(auto.apply(stored)[2], 220.);
         assert_eq!(auto.apply(stored)[0], 135., "the others stay automatic");

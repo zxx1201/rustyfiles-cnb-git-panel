@@ -60,6 +60,7 @@ mod hash_panel;
 mod i18n;
 mod i18n_en;
 mod folder_history;
+mod folder_notes;
 mod folder_view;
 mod icons;
 mod icon_theme;

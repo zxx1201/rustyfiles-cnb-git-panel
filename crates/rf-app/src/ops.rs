@@ -1263,6 +1263,8 @@ impl FolderView {
                                 // a pinned folder renamed in the list: its pin follows it
                                 crate::places::pins_follow(cx, &from, Some(&to));
                             });
+                            // 备注按条目名保存：改名后备注跟到新名字上
+                            let _ = this.update(cx, |v, cx| v.note_renamed(&old, &new_name, cx));
                         }
                         other => {
                             if let Ok(Err(e)) = other {

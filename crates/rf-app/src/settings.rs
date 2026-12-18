@@ -736,6 +736,11 @@ pub struct ColumnPrefs {
     pub tags: bool,
     pub git: bool,
     pub sync: bool,
+    /// 文件/文件夹的「备注」列：点击单元格就地编辑，备注保存在当前文件夹内的隐藏文件
+    /// `.rustyfiles-notes.json`（`folder_notes::NOTES_FILE`）里。
+    pub note: bool,
+    /// 「备注」列的宽度（px）。
+    pub note_width: u16,
     /// Widths of tags, git, sync.
     pub extra_widths: [u16; 3],
     /// Files' commit columns (inside a repository): last commit message, author, date, hash.
@@ -785,6 +790,8 @@ impl Default for ColumnPrefs {
             tags: true,
             git: true,
             sync: true,
+            note: true,
+            note_width: 200,
             extra_widths: [130, 120, 150],
             git_message: false,
             git_author: false,
