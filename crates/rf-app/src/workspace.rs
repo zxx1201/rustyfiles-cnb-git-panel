@@ -1816,6 +1816,13 @@ impl Workspace {
             let images = images.clone();
             cx.new(|cx| Preview::new(images, cx))
         };
+        // 预览窗格算完所选文件夹的大小时，把它同步到当前标签页的大小列与状态栏
+        cx.observe(&preview, |this, preview, cx| {
+            let Some((path, size)) = preview.read(cx).measured_folder_size() else { return };
+            let tab = this.active_tab().clone();
+            tab.update(cx, |tab, cx| tab.note_folder_size(&path, size, cx));
+        })
+        .detach();
         cx.observe(&places, |_, places, cx| {
             update_jump_list(places.read(cx));
             cx.notify()
@@ -6196,7 +6203,7 @@ impl Workspace {
 
         let tab = self.active_tab().read(cx);
         let in_folder = tab.location().path().is_some();
-        let (sel, _, _) = tab.selection_summary();
+        let sel = tab.selected.len();
         let has_sel = sel > 0;
         // the Extract button (discussion 677) is for a selection of archives only; worked out only while the button is on, and only for a
         // selection a glance can take in
@@ -8163,7 +8170,8 @@ impl Workspace {
         self.active_tab().update(cx, |tab, cx| tab.sync_selection_duration(in_folder && dur_enabled, cx));
         let tab = self.active_tab().read(cx);
         let count = tab.item_count();
-        let (sel, sel_size, has_dir) = tab.selection_summary();
+        let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
+        let (sel, sel_size, size_unknown) = tab.selection_summary(on_disk);
         let sel_dur = if dur_enabled { tab.selection_duration() } else { None };
         let loading = tab.loading;
         let ms = tab.load_ms;
@@ -8200,7 +8208,7 @@ impl Workspace {
         if in_folder {
             left = left.child(crate::i18n::items(count));
             if sel > 0 {
-                let (s, dur_shown) = format_selection_status(sel, sel_size, has_dir, sel_dur);
+                let (s, dur_shown) = format_selection_status(sel, sel_size, size_unknown, sel_dur);
                 has_dur = dur_shown;
                 left = left.child(div().text_color(p.text).child(s));
             }
@@ -8354,16 +8362,16 @@ impl Workspace {
 }
 
 /// Formats the status bar's selection summary (`"50 items selected · 4.20 GB · Total duration 1:24:15"`),
-/// returning `(text, has_duration)`. Media duration still displays when folders are mixed into
-/// the selection (even though byte size is omitted while `has_dir` is true).
+/// returning `(text, has_duration)`. `size_unknown` is true while a selected folder's size has not been
+/// measured yet (the byte size is then left out); media duration still displays for a folder selection.
 fn format_selection_status(
     sel: usize,
     sel_size: u64,
-    has_dir: bool,
+    size_unknown: bool,
     sel_dur: Option<crate::folder_view::SelectionDuration>,
 ) -> (String, bool) {
     let mut s = crate::i18n::items_selected(sel);
-    if !has_dir && sel_size > 0 {
+    if !size_unknown && sel_size > 0 {
         s.push_str(" · ");
         s.push_str(&format::size(sel_size));
     }

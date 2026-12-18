@@ -390,10 +390,10 @@ mod tests {
         // the process holds after it
         let baseline = toml::Table::try_from(Settings::parse_lenient_pub(text).unwrap()).unwrap();
         let mine = toml::Table::try_from(Settings::parse_migrated(text).unwrap()).unwrap();
-        // (`adaptive_offered`, `background_offered` and `seasonal_reset_done` are other migrations' own changes, not part of this story)
+        // (`adaptive_offered`, `background_offered`, `seasonal_reset_done` and `folder_sizes_default_on` are other migrations' own changes, not part of this story)
         let mut changed: Vec<&str> = mine
             .iter()
-            .filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && !["adaptive_offered", "background_offered", "seasonal_reset_done"].contains(&k.as_str()))
+            .filter(|(k, v)| baseline.get(k.as_str()) != Some(*v) && !["adaptive_offered", "background_offered", "seasonal_reset_done", "folder_sizes_default_on"].contains(&k.as_str()))
             .map(|(k, _)| k.as_str())
             .collect();
         changed.sort_unstable();

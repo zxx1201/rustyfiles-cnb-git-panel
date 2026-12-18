@@ -1061,6 +1061,14 @@ impl Preview {
 }
 
 impl Preview {
+    /// The folder size measured for the current target, once the walk has finished (the Size column shows it too).
+    pub fn measured_folder_size(&self) -> Option<(PathBuf, rf_win::foldersize::FolderSize)> {
+        match &self.folder_size {
+            Some((path, Some(size))) => Some((path.clone(), *size)),
+            _ => None,
+        }
+    }
+
     /// Walks `path` for the pane's folder size, on a background thread (the shared size cache); a newer target stops it.
     fn start_folder_size(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

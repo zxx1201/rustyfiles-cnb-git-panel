@@ -5519,7 +5519,7 @@ impl FolderView {
         .and_then(|path| {
             let calc = self.folder_sizes_here(cx) || cx.global::<crate::settings::Settings>().folder_sizes_everything;
             let on_disk = cx.global::<crate::settings::Settings>().folder_size_on_disk;
-            if calc { self.folder_size(path, cx).shown(on_disk) } else { self.folder_sizes.get(&path).and_then(|z| z.shown(on_disk)) }
+            if calc { self.folder_size(path, cx).shown(on_disk) } else { self.known_dir_size(&path, on_disk) }
         });
         let e = &self.entries[ei as usize];
         let selected = self.selected.contains(&ei);
@@ -6988,15 +6988,54 @@ impl FolderView {
         self.visible.len()
     }
 
-    pub fn selection_summary(&self) -> (usize, u64, bool) {
+    /// Selection count, total bytes (measured folder sizes included) and whether any selected folder's
+    /// size is still unknown (the status bar then leaves the byte size out).
+    pub fn selection_summary(&self, on_disk: bool) -> (usize, u64, bool) {
         let mut size = 0;
-        let mut has_dir = false;
+        let mut unknown_dir = false;
         for &i in &self.selected {
             let e = &self.entries[i as usize];
-            size += e.size;
-            has_dir |= e.is_dir();
+            if e.is_dir() {
+                // 只看本列表已经量好的大小（自动计算或预览窗格同步进来的），渲染状态栏时不再访问磁盘
+                let known = self.path_of(i).and_then(|p| match self.folder_sizes.get(&p) {
+                    Some(DirSize::Done(s)) => Some(DirSize::bytes(*s, on_disk)),
+                    _ => None,
+                });
+                match known {
+                    Some(b) => size += b,
+                    None => unknown_dir = true,
+                }
+            } else {
+                size += e.size;
+            }
         }
-        (self.selected.len(), size, has_dir)
+        (self.selected.len(), size, unknown_dir)
+    }
+
+    /// A folder's size was measured elsewhere (the preview pane, Properties): show it in this listing too.
+    pub(crate) fn note_folder_size(&mut self, path: &Path, size: rf_win::foldersize::FolderSize, cx: &mut Context<Self>) {
+        if self.folder_sizes.get(path) == Some(&DirSize::Done(size)) {
+            return;
+        }
+        // only folders of this listing (the preview may belong to another tab while switching)
+        let listed = (0..self.entries.len()).any(|i| self.entries[i].is_dir() && self.path_of(i as u32).as_deref() == Some(path));
+        if !listed {
+            return;
+        }
+        self.folder_sizes.insert(path.to_path_buf(), DirSize::Done(size));
+        self.resort_for_sizes(cx);
+        cx.notify();
+    }
+
+    /// Size text for a folder from what is already known (this listing's measurements or the shared cache the
+    /// preview pane fills); never starts a walk. `None`: nothing known yet, the column offers "Calculate size".
+    fn known_dir_size(&mut self, p: &Path, on_disk: bool) -> Option<String> {
+        if !matches!(self.folder_sizes.get(p), Some(DirSize::Done(_)) | Some(DirSize::Partial(_))) {
+            if let Some(s) = rf_win::foldersize::shared_cache().get(p) {
+                self.folder_sizes.insert(p.to_path_buf(), DirSize::Done(s));
+            }
+        }
+        self.folder_sizes.get(p).and_then(|s| s.shown(on_disk))
     }
 
     /// Folders whose size was measured carry it in their entry, so sorting by Size puts them
@@ -8735,7 +8774,7 @@ impl FolderView {
                 if folder_sizes {
                     self.folder_size(p, cx).shown(on_disk)
                 } else {
-                    self.folder_sizes.get(&p).and_then(|s| s.shown(on_disk))
+                    self.known_dir_size(&p, on_disk)
                 }
             });
             let calc_link = dir_path.filter(|_| dir_size.is_none());

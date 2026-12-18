@@ -1375,6 +1375,8 @@ pub struct Settings {
     /// With binary sizes: KiB, MiB, GiB instead of Explorer's KB, MB, GB (a request on Discord, 2026-11-23).
     pub binary_prefixes: bool,
     pub calculate_folder_sizes: bool,
+    /// 文件夹大小列默认开启（`migrate`，2026-12-18）：旧文件沿用上游默认的 `false`，迁移一次改为 `true`，之后在设置里关掉则保持关闭。
+    pub folder_sizes_default_on: bool,
     /// The preview pane measures a selected folder's size only when its "Calculate size" button is pressed (off: at once). Discussion
     /// 1127: selecting a big folder or a network one walked all of it.
     pub preview_folder_size_on_request: bool,
@@ -2127,7 +2129,8 @@ impl Default for Settings {
             select_previous_on_up: true,
             decimal_sizes: false,
             binary_prefixes: false,
-            calculate_folder_sizes: false,
+            calculate_folder_sizes: true,
+            folder_sizes_default_on: false,
             preview_folder_size_on_request: false,
             folder_sizes_on_network: true,
             folder_sizes_everything: false,
@@ -2762,6 +2765,12 @@ impl Settings {
             self.seasonal_decor = false;
             self.seasonal_reset_done = true;
         }
+        // 大小列的文件夹大小默认开启（2026-12-18）：旧文件里是上游默认的 `false`，迁移一次改为 `true`，
+        // 否则预览窗格能算出文件夹大小，大小列却一直显示「计算大小」。之后在设置里关掉则保持关闭。
+        if !self.folder_sizes_default_on {
+            self.calculate_folder_sizes = true;
+            self.folder_sizes_default_on = true;
+        }
     }
 
     /// Field by field: a value this version doesn't understand (a newer build's theme, a
@@ -3181,6 +3190,21 @@ mod tests {
         assert_eq!(renderer_mode(P::Gpu, true), M::Gpu);
         assert_eq!(renderer_mode(P::Gpu, false), M::Gpu);
         assert_eq!(renderer_mode(P::Cpu, false), M::Cpu);
+    }
+
+    #[test]
+    fn folder_sizes_are_on_by_default_and_migrate_once() {
+        // 旧文件里是上游默认的 false：迁移一次改为 true，大小列自动算文件夹大小
+        let mut s = super::Settings::parse_lenient("calculate_folder_sizes = false\n").unwrap();
+        s.migrate();
+        assert!(s.calculate_folder_sizes && s.folder_sizes_default_on);
+        // 迁移之后在设置里关掉则保持关闭
+        let mut s = super::Settings::parse_lenient("calculate_folder_sizes = false\nfolder_sizes_default_on = true\n").unwrap();
+        s.migrate();
+        assert!(!s.calculate_folder_sizes);
+        // 新文件默认开启
+        let s = Settings::parse_migrated("").unwrap();
+        assert!(s.calculate_folder_sizes && s.folder_sizes_default_on);
     }
 
     #[test]
